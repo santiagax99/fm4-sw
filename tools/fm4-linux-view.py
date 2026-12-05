@@ -7,7 +7,8 @@ seconds> <duration> <control>", times from process start). Listens on 127.0.0.1 
 with `ssh -L 8765:localhost:8765 <server>` and open http://localhost:8765/. FM4_VIEW_BIND=0.0.0.0
 opens it to the LAN (no password: trusted home network only).
 Usage: fm4-linux-view.py [run-dir] [port]
-       fm4-linux-view.py --displays :7,:8,:9,:10 [port]   (2x2 grid of X displays, no gamepad buttons)"""
+       fm4-linux-view.py --displays :7,:8,:9,:10 [port]   (2x2 grid of X displays, no gamepad buttons)
+       fm4-linux-view.py --displays auto [port]   (grid follows the live X sockets in FM4_VIEW_DISPLAY_RANGE, default 7-31)"""
 import json
 import os
 import re
@@ -27,18 +28,35 @@ import fm4_localenv
 
 
 def parse_displays(args):
-    """Split a leading `--displays :7,:8` option off args; returns (displays, remaining args)."""
+    """Split a leading `--displays :7,:8` option off args; returns (displays, remaining args).
+    `--displays auto` yields the string "auto" (truthy, so grid mode; see live_displays)."""
     if args[:1] != ["--displays"]:
         return [], args
+    if args[1:2] == ["auto"]:
+        return "auto", args[2:]
     names = args[1].split(",") if len(args) > 1 else []
     if not names or not all(re.fullmatch(r":\d+", n) for n in names):
-        sys.exit("--displays needs a comma-separated list like :7,:8")
+        sys.exit("--displays needs a comma-separated list like :7,:8, or auto")
     return names, args[2:]
 
 
 DISPLAYS, ARGS = parse_displays(sys.argv[1:])
 RUN = ARGS[0] if ARGS and not DISPLAYS else os.path.expanduser("~/fm4-switch/out/fm4-linux-run")
 PORT = int(ARGS[1 if not DISPLAYS else 0]) if len(ARGS) > (0 if DISPLAYS else 1) else 8765
+
+
+def live_displays():
+    """Explicit list, or in auto mode the X sockets within the range (keeps the server's own desktop out)."""
+    if DISPLAYS != "auto":
+        return DISPLAYS
+    lo, hi = map(int, (fm4_localenv.get("FM4_VIEW_DISPLAY_RANGE") or "7-31").split("-"))
+    try:
+        names = os.listdir("/tmp/.X11-unix")
+    except OSError:
+        return []
+    return [f":{n}" for n in sorted(int(m[1]) for m in map(re.compile(r"X(\d+)").fullmatch, names) if m) if lo <= n <= hi]
+
+
 CONTROLS = ["A", "B", "X", "Y", "START", "BACK", "UP", "DOWN", "LEFT", "RIGHT", "LB", "RB"]
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>FM4 reference run</title>
@@ -70,33 +88,37 @@ img{width:100%;aspect-ratio:16/9;object-fit:contain;background:#222;border:1px s
 img.down{visibility:hidden}</style>
 <div id="sv"></div><div id="g"></div>
 <script>
-const sv = document.getElementById("sv"), D = DISPLAYS, caps = {}, down = {}, info = {}, imgs = {}, restart = {};
+const sig = {}, still = {}, sv = document.getElementById("sv"), D = DISPLAYS, drop = {}, caps = {}, down = {}, info = {}, imgs = {}, restart = {};
 function show(d) { if (imgs[d]) imgs[d].style.opacity = /: idle$/.test(info[d] || "") ? 0.25 : 1; const t = d + " - " + (down[d] ? "display down" : info[d] || "..."), m = t.match(/^(.*?)([0-9.]+ fps|fps [?][^|]*)(.*)$/);
   if (!m || down[d]) { caps[d].textContent = t; return; }
   const b = document.createElement("b"); b.textContent = m[2]; caps[d].replaceChildren(m[1], b, m[3]); }
-for (const d of D) {
+function add(d) {
   const t = document.createElement("div"), c = document.createElement("div"), i = document.createElement("img");
   c.className = "c"; t.append(c, i); document.getElementById("g").append(t);
   caps[d] = c; imgs[d] = i; show(d);
-  let live = true, polling = false;  // live: <img> shows /stream; otherwise PNG polling until the 10 s retry
-  const q = () => encodeURIComponent(d), stream = () => { live = true; i.src = "/stream?d=" + q() + "&t=" + Date.now(); };
+  let live = true, polling = false, dead = false;  // live: <img> shows /stream; otherwise PNG polling until the 10 s retry
+  const q = () => encodeURIComponent(d), stream = () => { if (dead) return; live = true; i.src = "/stream?d=" + q() + "&t=" + Date.now(); };
   restart[d] = () => { if (live) stream(); };
-  const next = () => { if (live) { polling = false; return; } const n = new Image();
+  const next = () => { if (dead) return; if (live) { polling = false; return; } const n = new Image();
     n.onload = () => { if (!live) { down[d] = false; i.className = ""; i.src = n.src; show(d); } setTimeout(next, 1000); };
     n.onerror = () => { if (!live) { down[d] = true; i.className = "down"; show(d); } setTimeout(next, 1000); };
     n.src = "/frame.png?d=" + q() + "&t=" + Date.now(); };
   i.onload = () => { if (live) { down[d] = false; i.className = ""; show(d); } };
-  i.onerror = () => { if (!live) return; live = false; if (!polling) { polling = true; next(); } setTimeout(stream, 10000); };
+  i.onerror = () => { if (dead || !live) return; live = false; if (!polling) { polling = true; next(); } setTimeout(stream, 10000); };
+  drop[d] = () => { dead = true; i.src = ""; t.remove(); for (const m of [caps, down, info, imgs, restart, drop, sig, still]) delete m[d]; D.splice(D.indexOf(d), 1); };
   stream();
 }
-function poll() { fetch("/status").then(r => r.json()).then(j => { Object.assign(info, j.displays); sv.textContent = j.server; for (const d of D) show(d); })
+for (const d of [...D]) add(d);
+// The server rescans live displays (auto mode), so tiles come and go without a page reload.
+function poll() { fetch("/status").then(r => r.json()).then(j => { const now = Object.keys(j.displays); Object.assign(info, j.displays); sv.textContent = j.server;
+    for (const d of [...D]) if (!now.includes(d)) drop[d](); for (const d of now) if (!caps[d]) { D.push(d); add(d); } for (const d of D) show(d); })
   .catch(() => {}).finally(() => setTimeout(poll, 3000)); }
 poll();
 // Watchdog: a multipart stream whose connection silently died (e.g. the ssh tunnel restarted) fires
 // no error and keeps showing its last frame. If a tile with a running game has not changed for 20 s,
 // reconnect its stream.
 const cv = document.createElement("canvas"); cv.width = 32; cv.height = 18;
-const cx = cv.getContext("2d", {willReadFrequently: true}), sig = {}, still = {};
+const cx = cv.getContext("2d", {willReadFrequently: true});
 setInterval(() => { for (const d of D) { const i = imgs[d]; if (!i || down[d] || !i.naturalWidth) continue;
   try { cx.drawImage(i, 0, 0, 32, 18); const p = cx.getImageData(0, 0, 32, 18).data; let h = 0;
     for (let k = 0; k < p.length; k += 4) h = (h * 31 + p[k] + p[k + 1] * 3 + p[k + 2] * 7) | 0;
@@ -197,7 +219,7 @@ def server_line():
 
 def display_status():
     """Map each display to what runs there, from /proc (comm is exact, never a command-line match)."""
-    status = {d: "idle" for d in DISPLAYS}
+    status = {d: "idle" for d in live_displays()}
     # FM4_DISPLAY_OWNERS="7=name,8=name" labels the displays (environment or tools/local.env).
     owners = {":" + k.strip(): v.strip() for k, _, v in (item.partition("=") for item in (fm4_localenv.get("FM4_DISPLAY_OWNERS") or "").split(",")) if v}
     vram = parse_pmon(smi("pmon", "-c", "1", "-s", "um"))
@@ -312,14 +334,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if DISPLAYS:
                 display = parse_qs(url.query).get("d", [""])[0]
-                if url.path == "/frame.png" and display in DISPLAYS:
+                shown = live_displays()
+                if url.path == "/frame.png" and display in shown:
                     self.reply(display_frame(display), "image/png")
-                elif url.path == "/stream" and display in DISPLAYS:
+                elif url.path == "/stream" and display in shown:
                     self.stream(display, parse_qs(url.query))
                 elif url.path == "/status":
                     self.reply(json.dumps(display_status()).encode(), "application/json")
                 elif url.path == "/":
-                    self.reply(GRID.replace("DISPLAYS", json.dumps(DISPLAYS)).encode(),
+                    self.reply(GRID.replace("DISPLAYS", json.dumps(shown)).encode(),
                                "text/html; charset=utf-8")
                 else:
                     self.send_error(404)

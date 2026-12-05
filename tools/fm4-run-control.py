@@ -108,6 +108,7 @@ AP = re.compile(r"Autopilot: lap (\d+)/(\d+), pos (\d+)/(\d+), speed (-?[\d.]+) 
 DONE = re.compile(r"Autopilot: lap (\d+) done in (\d+):(\d\d(?:\.\d+)?)")
 STOPPED = re.compile(r"Autopilot: stopped for ([\d.]+) s")
 LOST = re.compile(r"Autopilot: the player.s car is not among the race participants")
+UI = re.compile(r"UI screen: (\w+) \(scene \d+\)")  # the game logs each UI scene it creates
 MARK = re.compile(r"Render scenario \S+ pushed: race MSAA, tiling 2")
 PRESS = 0.2  # duration of every scripted press
 PRESS_LEAD = 0.5  # screens route: a press is scheduled this far (at most --lead) ahead of "now"
@@ -377,7 +378,8 @@ OPPOSITE = {"RIGHT": "LEFT", "LEFT": "RIGHT", "UP": "DOWN", "DOWN": "UP"}
 # RIGHT presses from the first entry to the target (a steering step never presses more than this + 2); unknown targets: none
 EXPECTED = {"maker": {"cadillac": 11}, "car": {"cts": 1}, "env": {"catalunya": 2}}
 STEP_KEYS = ("name", "action", "ref", "box", "tol", "key", "target_ref", "target_box", "max_presses", "timeout", "gap",
-             "settle", "optional", "fallback_wait", "guard", "min_game_s", "count", "count_gap", "target_tol", "repress_any", "expected")
+             "settle", "optional", "fallback_wait", "guard", "min_game_s", "count", "count_gap", "target_tol", "repress_any", "expected",
+             "scene", "after")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -401,23 +403,25 @@ def screen_route(o):
         dict(name="main-steer", action="press_until", ref="main-playcareer", target_ref="main-freeplay", box=row,
              key="RIGHT", max_presses=6, expected=3),
         dict(name="main-enter", action="press", ref="main-freeplay", target_ref="quickrace", box=row),
-        dict(name="quickrace-enter", action="press", ref="quickrace", box=row, target_ref="maker-first", target_box=nb),
+        dict(name="quickrace-enter", action="press", ref="quickrace", box=row, target_ref="maker-first", target_box=nb,
+             scene="115_C_BUY_MFRSELECT"),
         dict(name="maker-steer", action="press_until", ref="maker-first", target_ref="maker-" + mk, box=nb, key="RIGHT",
              max_presses=30, **ex("maker", mk)),
-        dict(name="maker-pick", action="press", ref="maker-" + mk, box=nb, target_ref="car-first-" + mk),
+        dict(name="maker-pick", action="press", ref="maker-" + mk, box=nb, target_ref="car-first-" + mk, scene="108_C_BUY_CARSELECT"),
         dict(name="car-steer", action="press_until", ref="car-first-" + mk, target_ref="car-" + car, box=nb, key="RIGHT",
              max_presses=8, **ex("car", car)),
         # A shows the car's beauty view (panel hidden), the next A opens Assists & Difficulty (blurred, changing background: no
         # reference), the next one the environment select: A every --car-gap s until env-first shows (an extra A is harmless)
         dict(name="car-pick", action="press", ref="car-" + car, target_ref="env-first", box=nb, key="A", max_presses=6,
-             guard="disc2", gap=o.car_gap, repress_any=True),
+             guard="disc2", gap=o.car_gap, repress_any=True, scene="122_F_TRK_LOCSELECT"),
         dict(name="env-steer", action="press_until", ref="env-first", target_ref="env-" + env, box=nb, key="RIGHT",
              max_presses=40, **ex("env", env)),
         dict(name="env-pick", action="press", ref="env-" + env, box=nb, target_ref="track-" + trk,
-             optional=["target_ref"], fallback_wait=6),
+             optional=["target_ref"], fallback_wait=6, scene="123_F_TRK_TRACKSELECT"),
         dict(name="go-race", action="press", ref="track-" + trk, box=nb, target_ref="prerace", optional=["ref", "target_ref"],
-             timeout=o.load_timeout, repress_any=True),
-        dict(name="load", action="wait", ref="prerace", box=nb, optional=["ref"], fallback_wait=70, timeout=o.load_timeout),
+             timeout=o.load_timeout, repress_any=True, scene="17_DYNAMIC_LOADING_FREEPLAY"),
+        dict(name="load", action="wait", ref="prerace", box=nb, optional=["ref"], fallback_wait=70, timeout=o.load_timeout,
+             scene="4_C_INI_PRERACE", after=3),
         dict(name="final", action="press", key="A", count=2, count_gap=1.5),
     ]
 
@@ -452,7 +456,8 @@ def norm_steps(raw, o):
                       gap=float(r.get("gap", 8)), settle=float(r.get("settle", o.settle_menu)),
                       fallback_wait=float(r.get("fallback_wait", 0)), min_game_s=float(r.get("min_game_s", 0)),
                       count=int(r.get("count", 1)), count_gap=float(r.get("count_gap", 1.5)),
-                      max_presses=int(r.get("max_presses", 3)), optional=list(r.get("optional", [])), guard=r.get("guard"))
+                      max_presses=int(r.get("max_presses", 3)), optional=list(r.get("optional", [])), guard=r.get("guard"),
+                      scene=r.get("scene"), after=float(r.get("after", 0)))
         except (argparse.ArgumentTypeError, ValueError, TypeError, KeyError) as e:
             raise ValueError("step %s: bad value (%s)" % (name, e))
         for k in ("ref", "target_ref"):
@@ -471,6 +476,8 @@ def norm_steps(raw, o):
         if act == "press" and bool(st["ref"]) != bool(st["target_ref"]):
             raise ValueError("step %s: a press step needs ref AND target_ref (success = the next screen shows), or neither "
                              "(blind press)" % name)
+        if st["scene"] is not None and (not isinstance(st["scene"], str) or not re.fullmatch(r"\w+", st["scene"]) or act == "press_until"):
+            raise ValueError("step %s: scene is a UI scene name, for press and wait steps only" % name)
         if st["repress_any"] and act != "press":
             raise ValueError("step %s: repress_any is for press steps only" % name)
         if act == "wait" and not st["ref"]:
@@ -538,6 +545,7 @@ class Ctl:
         s.inp = os.path.join(o.run_dir, "input.txt")
         s.tail = Tail(os.path.join(o.run_dir, "game.log"),
                       o.from_start or (o.route in ("freeplay", "screens") and not o.no_from_start))
+        s.uitail, s.ui = Tail(os.path.join(o.run_dir, "game.log"), True), []  # scene names in log order (own tail: the main one is read after the route)
         s.race_start = s.race_start_ts = None
         s.marks = 0
         s.lap = s.laps = s.pos = s.cars = None
@@ -636,6 +644,15 @@ class Ctl:
             time.sleep(o.verify_every)
 
     # ---- screens route: closed loop, see the module doc ----
+    def scenes(s):
+        """All UI scene names logged so far, in order (empty if the build has no UI screen hook)."""
+        s.ui += [m.group(1) for m in map(UI.search, s.uitail.poll()) if m]
+        return s.ui
+
+    def scene_after(s, mark, name):
+        """The scene `name` was logged after the first `mark` scenes."""
+        return name in s.scenes()[mark:]
+
     def sc(s, x):
         return x * s.o.gap_scale
 
@@ -747,6 +764,15 @@ class Ctl:
         return "unconf"
 
     def st_wait(s, st):
+        if st["scene"] and s.scenes():  # hook present: wait for the scene instead of a blind sleep
+            end = time.time() + s.sc(st["timeout"])
+            while not s.scene_after(0, st["scene"]):
+                if time.time() > end:
+                    s.fail(st, "scene %s not logged within %g s" % (st["scene"], st["timeout"]))
+                s.look(st)  # keeps the dead-end check running
+                s.nap(s.o.verify_every)
+            s.tr(st, "scene %s logged" % st["scene"])
+            return s.nap(st["after"])
         if s.absent(st):
             s.nap(st["fallback_wait"])
             return s.look(st)  # blind wait: at least never leave a dead-end screen unseen
@@ -768,12 +794,14 @@ class Ctl:
         for n in range(1, st["max_presses"] + 1):
             if img is not None and (n == 1 or s.near(st, img, ref, st["box"])):
                 s.guard(st, img)  # only on the screen the step started from, not on the screens that follow
-            t0 = time.time()
+            t0, mark = time.time(), len(s.scenes())
             s.hit(st, "(%d/%d)" % (n, st["max_presses"]))
             s.nap(st["settle"])
             end = t0 + s.sc(st["timeout"])
             while True:
                 img = s.look(st)
+                if st["scene"] and s.scene_after(mark, st["scene"]):
+                    return s.tr(st, "scene %s logged" % st["scene"])
                 if img is not None:
                     hit = {"yes": True, "unconf": None}.get(s.settle_target(st, img), False)
                     if hit:

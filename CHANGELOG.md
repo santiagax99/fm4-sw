@@ -1,0 +1,94 @@
+# Changelog
+
+Releases come first. The daily log follows. Details and per-run numbers are in
+[docs/README.md](docs/README.md).
+
+## Unreleased
+
+- The Switch build skips 24 EDRAM transfer pairs by default (`fh1_debug_skip_transfers`). The game overwrites
+  each destination before it reads it. Transfer passes drop from 529 to 0 a frame in the garage and from 660 to 3
+  in the cockpit.
+- New cvar `content_install_dir` installs Xbox 360 content packages at startup. FM4 uses it for the Disc 2 car
+  packs.
+- New option `fm4_other_car_min_lod`: a coarser LOD floor for the other cars in races.
+- The runtime exits with code 2 on a command-line parse error. Before, one repeated option made it drop every
+  option and run with the defaults.
+- Patches regenerated: shiftglue-sdk `6ef8b5f`, fm4-static-recomp `b392f61`.
+
+## 0.1.0 - 2026-12-05
+
+First release. It is source only: patches, scripts and the engineering log. It ships no binaries,
+no game data and no generated game code. You need your own copy of Forza Motorsport 4 Disc 1 and a
+Switch that runs Atmosphère. See the [README](README.md).
+
+- The port boots on a real console. Menus, car selection and races work.
+- Console results at 960x540 (NRO `05004991`): career menu 17.8 fps (median), cockpit camera 26.1 fps,
+  bumper camera 30.2 fps.
+- Patches for shiftglue-sdk (base `d16189f`) and fm4-static-recomp (base `160ef51`), the Mesa NVK patch
+  chain, test-emulator patches and the Rev 1 hook file.
+- Autopilot: the game's own AI drives the player's car, so test runs need no input.
+- Fixes: second-race crash (fiber teardown), LZX heap leak, memory-budget crashes. Lazy XMA state and an
+  NVK cache cap add heap headroom.
+- Tooling: build, Linux reference runs, console driving, run analysis. Settings come from `tools/local.env`.
+- Docs split by topic, with `AGENTS.md`, `llms.txt` and machine-readable `docs/status.json`.
+- License: BSD-3-Clause for the original files, with per-patch upstream licenses in `NOTICE`.
+
+Known gaps: the menu and cockpit frame rate is below the native rate. Music can drag. The ZCULL work is
+not merged. Disc 2 car support is in progress.
+
+## Daily log
+
+## 2026-12-05
+
+- **Patch refresh** (fm4-static-recomp `8660c74`): autopilot start delay and extra state-line fields, race camera field
+  and `fm4_race_camera`. The Rev 1 hook file gained the two race-camera hooks (`Fm4RaceCameraManager`, `Fm4RaceCameraSet`).
+- **Docs for agents.** `AGENTS.md`, `CLAUDE.md`, `llms.txt`. The 3000-line plan split by topic into
+  `docs/status.md`, `architecture.md`, `build.md`, `performance.md`, `memory.md`, `stability.md`,
+  `autopilot.md` and `history.md` (text moved verbatim, `PLAN.md` is now an index);
+  machine-readable `docs/status.json`; BSD-3-Clause `LICENSE` and per-patch `NOTICE`.
+- **Patches regenerated** (shiftglue-sdk `a3d7cc8`, fm4-static-recomp `04a1e33`): lazy XMA decoder
+  state (default on, heap headroom on the Switch), NVK buffer cache cap, NvMap live accounting and
+  the inert `nvk_zcull_load` cvar.
+- **Run tooling.** `fm4-run-control.py`, `fm4-track-map.py`, `fm4-memory-timeline.py` and
+  `fm4-load-windows.py`: controller, per-lap load map and per-window memory/GPU summaries for
+  console and Linux runs.
+- **Repository polish.** README restructured (status tables, architecture diagram, build from
+  scratch with exact upstream revisions, FAQ), `docs/README.md` index into PLAN.md,
+  `tools/README.md`, `.gitattributes` for the generated patches. Stale duplicate patches removed
+  from `tools/`.
+- **Mesa reproducibility.** The server's Mesa tree is exactly mesa-switch `d4a00ea0ab3` plus
+  masseffect-nx's Mesa patch plus the three small patches in `patches/` (new:
+  `mesa-switch-build-opt2.patch`). Verified by applying them to a clean checkout.
+- **Autopilot, LZX fix, live viewer, server tooling.** Patches regenerated: autopilot for
+  repeatable race test runs, LZX heap-leak fix, a hook for the HUD mirror option. The analysis
+  TOML copy carries the new hooks. `fm4-linux-view.py` streams live video per display (with a
+  fallback and a watchdog).
+- **Patch fix.** shiftglue-sdk: `platform.h` is included before the `REX_PLATFORM_*` checks, so
+  builds without a precompiled header work.
+- **Build.** Shared ccache for the Linux and Switch builds (a second Linux build into a fresh
+  output directory hit 99.8 % and ran 7.2x faster: 133 s against 958 s).
+- **Fiber teardown fix and parallel emulators.** Fixes the crash on the second race entry.
+  Several Linux reference emulators can run side by side on one GPU, each on its own X display.
+- **Menu size, shader specialization.** Patches regenerated (shiftglue-sdk b0e9150,
+  fm4-static-recomp e207d0d). RTX reference runs on the build server; NAK shader statistics
+  tool. A thread-dump GDB script for the console. PLAN.md: GPU clock fix, menu and race render
+  cuts, START RACE finding, tap latch, NAK texture-sign specialization.
+- **Stability checkpoint.** Patches regenerated (shiftglue-sdk cb74eb0, fm4-static-recomp
+  24be338). The Rev 1 analysis TOML with the port's hooks (thumbnail, frame and present wait,
+  mirror, diagnostics). `fm4-server-build.sh` builds the NRO on the LAN build server.
+
+## 2026-12-04
+
+- **Plan, tools and patches checkpoint.** `docs/PLAN.md` with the console runs up to 93, the
+  console and build tools (run loop, cycle script, Linux reference scripts) and
+  the patches for the upstream trees (shiftglue-sdk a79b87a, fm4-static-recomp c0392f7). First
+  races on the console, with menus at 11-12 fps and the race at 3-5 fps at the start of the
+  day, about 18 fps by its end.
+
+## 2026-12-03 (before the repository existed; from PLAN.md)
+
+- Research and bases pinned (shiftglue-sdk `d16189f`, fm4-static-recomp `160ef51`).
+- M0: the toolchain (devkitA64, libnx) and Mesa NVK for Horizon build on the LAN server.
+- M1: the ShiftGlue SDK merged with masseffect-nx's Horizon layer builds and links for Switch.
+- M2: the first FM4 NRO builds from the user's own disc. First console runs: image, sound, input
+  and intro video work.

@@ -1,0 +1,4190 @@
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 12-11 theirs 12-12
++#include <rex/filesystem/devices/host_path_device.h>
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 14-13 theirs 15-191
++#include <rex/filesystem/block_cache.h>
++#include "startup_trace.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <new>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/platform.h>
++#include <rex/string.h>
++
++/*
++ * Size of the read-ahead window, in KB. 0 turns it off.
++ *
++ * 256 KB rather than 64 KB. With 64 KB the entry threshold was 16 KB (window/4), and the game does
++ * not do a single read of 16 KB or less: its average is 375 KB and the smallest one it repeats in a
++ * loop is 64 KB (measured with 64 KB: 5 hits out of 1,232 reads). With 256 KB the threshold lands
++ * exactly on those 64 KB. The RAM ceiling goes down, not up: 16 windows x 256 KB = 4 MB, against
++ * 128 x 64 KB = 8 MB.
++ */
++REXCVAR_DEFINE_INT32(masseffect_io_window_kb, 256, "Filesystem",
++                     "Read-ahead per file, in KB (0 = off). Read-only data only.");
++
++// How many windows can exist at once. A hard cap so that opening many files does not eat the RAM.
++// 128 was an arbitrary number; in a whole measured session there were never more than 10 live windows.
++REXCVAR_DEFINE_INT32(masseffect_io_windows_max, 16, "Filesystem",
++                     "Maximum number of files with read-ahead at the same time.");
++
++/*
++ * Split large direct reads into pieces of this many MB. 0 = a single call.
++ *
++ * The worst case measured is a pread() of 19,932,032 bytes that takes 261.5 ms (there are 7 reads
++ * over 8 MB, 169.2 ms on average). During those 261 ms the thread passes no point where the
++ * scheduler can cleanly switch it out, and the per-file lock of XFile (file_lock_) stays held the
++ * whole time.
++ *
++ * The cost of splitting can be bounded with the same data: fitting time = fixed + bytes/rate over
++ * the 4.00 MB reads (59.8 ms on average, 21 samples) and the 19.01 MB reads (275.6 ms, 2 samples)
++ * gives rate = 69.5 MB/s and fixed = 2.3 ms per call. So splitting 19 MB into 4 MB pieces is 4
++ * extra calls = +9 ms over 275 (+3 %); 1 MB pieces would be 18 extra = +41 ms (+15 %). Hence 4
++ * and not 1.
++ *
++ * In exchange, the worst pread drops from 261 ms to about 60, and short reads from the file system
++ * are no longer visible: the loop keeps asking from where it stopped and only stops when a piece
++ * returns 0 bytes (real end of file). The unsplit path returned the short read as it was.
++ *
++ * Measured: this does not raise FPS. Reads run on a thread other than the render thread, and outside
++ * loading screens there is no correlation between slow reads and stutters. It is on because it
++ * bounds the worst case and fixes short reads, not because a gain is expected.
++ */
++REXCVAR_DEFINE_INT32(masseffect_io_chunk_mb, 4, "Filesystem",
++                     "Splits large direct reads into pieces of this many MB (0 = in a single call).");
++
++/*
++ * RAM read cache by blocks (masseffect_io_cache_mb, off). The game rereads the same data from the SD
++ * every lap.
++ *
++ * Measured over 5 minutes of play (line `[io] ranges:`):
++ *     from minute 2 on, between 79 % and 95 % of the bytes the game reads from disk had already
++ *     been read before, and the sizes repeat with the lap period (20.9 MB three times, 13.0-13.6 MB
++ *     twice...).
++ * The game streaming works per zone pack: on leaving a zone it releases the whole
++ * pack and on entering again it asks for it again. We evict nothing (`0 evictions` in every
++ * report): the one releasing it is the game's memory manager, and it cannot be told no.
++ *
++ * What can be done is make the second time not cost a trip to the SD. In a race that is 441
++ * reads, 181.5 MB and 4,447 ms inside read(), with single reads of up to 132 ms: until the pack
++ * arrives, the facade shows the fallback texture, which is the "finishes loading when I get
++ * close" effect seen on the console.
++ *
++ * 256 KB blocks with LRU. Missing blocks are read grouped, in a single pread per contiguous range,
++ * so the first read costs the same as without the cache (not 36 calls for one of 9 MB) and later
++ * ones are memcpy. Only read-only devices and files opened without write access: the game data
++ * never changes.
++ *
++ * Sized at 64 MB: the unique bytes of a whole race are ~36 MB (181 MB with 80 % rereads), so the
++ * whole route fits. 0 turns it off.
++ *
++ * ================================================================================================
++ *  Off: on the console it does the opposite of what it promises.
++ *
++ *  Its own report on the console:
++ *      304.6 MB delivered, 318.3 read from the SD, 1,053 blocks evicted
++ *  It reads more disk than it saves. On the PC it gave 254 delivered against 217 read, which was
++ *  misleading. The difference: on the console the race asks for more unique data than fits, the LRU
++ *  evicts nonstop, and each 256 KB block is brought in to serve a small request and thrown away
++ *  before it is reused. The 256 KB amplification per request eats the savings and more.
++ *
++ *  It also blocks: `g_cache_mutex` is a single mutex for all files and is held during the disk
++ *  read. Any other reading thread waits behind it. (Careful when measuring: that time does not
++ *  show in `[io] 15 s`, which only times inside read(); that line showed 32 ms per 15 s while the
++ *  game crawled.)
++ * ================================================================================================
++ */
++REXCVAR_DEFINE_INT32(masseffect_io_cache_mb, 0, "Filesystem",
++                     "RAM cache of what was already read from disk, in MB (0 = off). Read-only data "
++                     "only. The game rereads the same data over and over.");
++
++/*
++ * Read cache by exact range. This is the second attempt, not the block cache above.
++ *
++ * What was measured. Across two different builds the per-lap stutter pattern is identical: a period
++ * of 62-68 s, three or four fixed places, always in the same order and with the same size. In those
++ * frames the breakdown says GPU 27-29 ms (normal) and the `record` stage 0.2-0.4 ms: the time is
++ * neither in the GPU nor in recording. What does go together with the big stutters are `[io] SLOW`
++ * reads of a large streaming archive marked (REREAD), of 11 to 20 ms, and the worst one of the session
++ * blocks for 132 to 140 ms. They are rereads of the zone pack: the game releases the pack on
++ * leaving and asks for it again on entering, with the same offset and the same size.
++ *
++ * Why by range and not by blocks. The block cache above (masseffect_io_cache_mb) failed on the console
++ * because of the blocks: only 1 % of the offsets the game asks for are aligned to 256 KB, so it
++ * brought 365 KB from the SD for every 110 KB requested (x3.3 amplification) and ended up reading
++ * more disk than it saved. Storing the exact range (file, offset, bytes) makes the amplification
++ * zero by construction: not a single byte the game did not ask for is read.
++ *
++ * 4 MB floor (first sizing; lowered below). Only requests of 4 MB or more got in. That leaves out
++ * entirely the small requests, the ones that sank the previous attempt, and keeps exactly the
++ * spikes the player notices.
++ *
++ * The numbers, simulated on the session logs: the slowest read of the race goes from 132.2 ms to
++ * 29, and the 12 spikes of 80 ms or more go to 0. It costs 20.9 MB, 3 entries and 0 evictions.
++ *
++ * The cap cannot be lowered. With a 20 MB cap the result is zero spikes avoided: the three entries
++ * do not fit, the LRU evicts them before they are reused and not a single hit is scored. It is a
++ * cliff, not a slope, and it is exactly what sank the block cache. 32 MB and no less.
++ *
++ * Where that RAM comes from: the host heap (1,024 MB, runtime_switch.cpp), of which the guest
++ * backing eats 506. Not the GPU budget, which is separate. That is why the first sizing stopped
++ * at 32.
++ *
++ * The lock is not held across the disk read. The other failure of the block cache was that
++ * g_cache_mutex, a single mutex for all files, stayed held inside the pread: any other reading
++ * thread waited behind it, and that time did not show in `[io] 15 s` (which only times inside
++ * read()). Here the lock is taken to look up the table and released before going to disk; the
++ * data lives in a shared_ptr, so copying it needs no lock either, and an eviction cannot free the
++ * buffer another thread is reading.
++ */
++/*
++ * Resized from the race logs. The first version (cap 32, floor 4 MB) hit 25 % and saved 10 ms
++ * per race. Two misreadings of the data:
++ *
++ * 1. The 34 evictions were not race data: they were the sequential sweep of the level load
++ *    (34 blocks of a large streaming file, 4 MB at a time, 154 MB, each read once). Raising the cap from 32
++ *    to 128 did not buy a single hit. What is needed is not storing that sweep (see SaveRange).
++ * 2. The 4 MB floor did not see what repeats during a race, which is small: 62 distinct requests
++ *    of 0.14 to 2.0 MB (24.7 MB in total), repeated 2 to 10 times each, almost all from
++ *    a large streaming file. Simulated on the real trace: floor 4 MB -> 16.6 % hits and 10 ms; floor
++ *    256 KB -> 52.7 % and 1,132 ms saved per race. Footprint with that floor: 56.6 MB, so 64 MB
++ *    is the first cap with 0 evictions, and above it nothing is gained.
++ *
++ * Memory: it comes from the host heap (1,024 MB), not from the GPU heap. With ~506 MB for the guest
++ * and the thread stacks, 64 MB leaves margin; 128 would not in the pessimistic case.
++ */
++REXCVAR_DEFINE_INT32(masseffect_io_ranges_mb, 64, "Filesystem",
++                     "Cache of reads by exact range, total cap in MB (0 = off). 64 = the measured "
++                     "footprint of a session (56.6 MB) without evictions; more buys nothing.");
++
++// Floor, in KB. At 4 MB it left out everything that is reread during a race (0.14-2.0 MB).
++REXCVAR_DEFINE_INT32(masseffect_io_ranges_min_kb, 256, "Filesystem",
++                     "Only reads of this many KB or more are cached. 256 = the point where the simulation "
++                     "stops gaining (with 128 evictions go up and hits go down).");
++
++// Compatibility: the old cvar in MB. If a toml sets it to a value > 0, it overrides the KB one.
++REXCVAR_DEFINE_INT32(masseffect_io_ranges_min_mb, 0, "Filesystem",
++                     "OBSOLETE (build 131): use masseffect_io_ranges_min_kb. If it is > 0 it takes precedence over the KB one.");
++
++// Per-entry ceiling: a single read cannot take more than this out of the total cap.
++REXCVAR_DEFINE_INT32(masseffect_io_ranges_max_mb, 12, "Filesystem",
++                     "No entry of the range cache exceeds this many MB.");
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 17-16 theirs 195-603
++namespace {
++std::atomic<uint64_t> g_hits{0};
++std::atomic<uint64_t> g_filled{0};
++std::atomic<uint64_t> g_direct{0};
++std::atomic<uint64_t> g_bytes_ram{0};
++std::atomic<int64_t> g_live_windows{0};
++
++// Above this it does not pay off: the request is already large and the window would only add an extra copy.
++constexpr size_t kSubmissionMaxFraction = 4;  // request <= window/4
++
++/* The read cache (see masseffect_io_cache_mb). */
++constexpr size_t kBlockCache = 256 * 1024;
++
++struct BlockCache {
++  std::vector<uint8_t> data;  // may be shorter than kBlockCache at end of file
++  uint64_t usage = 0;            // for the LRU
++};
++
++std::mutex g_cache_mutex;
++std::unordered_map<uint64_t, BlockCache> g_cache;   // key: file id << 32 | block
++std::map<uint64_t, uint64_t> g_cache_lru;            // use -> key, oldest first
++std::unordered_map<std::string, uint32_t> g_cache_ids;  // path -> id, so the key is exact
++uint64_t g_cache_bytes = 0;
++uint64_t g_cache_usage = 0;
++uint64_t g_cache_hits = 0;
++uint64_t g_cache_failures = 0;
++uint64_t g_cache_bytes_served = 0;
++uint64_t g_cache_bytes_disk = 0;
++uint64_t g_cache_evicted = 0;
++uint64_t g_cache_report = 0;
++bool g_cache_no_memory = false;  // turned itself off for lack of RAM: not retried
++
++// Stable id per path, assigned the first time it is opened. With it, the block key cannot
++// collide between files (a 64-bit hash could, and a collision would serve another file's data).
++uint32_t IdOfPath(const std::string& path) {
++  std::lock_guard lock(g_cache_mutex);
++  const auto [it, new_value] = g_cache_ids.try_emplace(path, uint32_t(g_cache_ids.size() + 1));
++  return it->second;
++}
++
++// Marks a block as just used. Called with g_cache_mutex held.
++void TouchBlock(uint64_t key, BlockCache& block) {
++  if (block.usage) {
++    g_cache_lru.erase(block.usage);
++  }
++  block.usage = ++g_cache_usage;
++  g_cache_lru[block.usage] = key;
++}
++
++// Brings the cache under the limit by dropping the oldest blocks. Called with g_cache_mutex held.
++void PruneCache(size_t limit) {
++  while (g_cache_bytes > limit && !g_cache_lru.empty()) {
++    const auto old = g_cache_lru.begin();
++    const auto it = g_cache.find(old->second);
++    if (it != g_cache.end()) {
++      g_cache_bytes -= it->second.data.size();
++      g_cache.erase(it);
++      ++g_cache_evicted;
++    }
++    g_cache_lru.erase(old);
++  }
++}
++
++/*
++ * Serves the read from RAM, bringing from disk only the missing blocks (grouped, one pread per
++ * contiguous range). Returns false if it cannot: then the usual path answers and nothing that
++ * matters has been touched.
++ */
++bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_t byte_offset,
++                  size_t* out_bytes_read) {
++  const size_t limit = static_cast<size_t>(REXCVAR_GET(masseffect_io_cache_mb)) * 1024u * 1024u;
++  const size_t request = buffer.size();
++  if (!limit || !request || !id || g_cache_no_memory) {
++    return false;
++  }
++  const uint64_t first = byte_offset / kBlockCache;
++  const uint64_t last = (byte_offset + request - 1) / kBlockCache;
++  // A request larger than half the cache would fill it on its own and evict everything useful.
++  if ((last - first + 1) * kBlockCache > limit / 2) {
++    return false;
++  }
++
++  std::lock_guard lock(g_cache_mutex);
++  size_t copied = 0;
++  for (uint64_t b = first; b <= last; ++b) {
++    const uint64_t key = (static_cast<uint64_t>(id) << 32) | b;
++    auto it = g_cache.find(key);
++    if (it == g_cache.end()) {
++      // Contiguous run of missing blocks: a single read for all of them.
++      uint64_t end = b;
++      while (end < last && !g_cache.count((static_cast<uint64_t>(id) << 32) | (end + 1))) {
++        ++end;
++      }
++      const size_t span = static_cast<size_t>(end - b + 1) * kBlockCache;
++      size_t read = 0;
++      /*
++       * If the console does not have that RAM, the cache turns itself off and does not try again:
++       * the game carries on down the usual path. It can never bring the process down for lack of memory.
++       */
++      try {
++        std::vector<uint8_t> tmp(span);
++        /*
++         * Same as DirectRead: in pieces, and a short read is not end of file (the file system
++         * truncates large ones). The loop only stops when a piece returns 0 bytes. Without this,
++         * half-filled blocks would be cached and the game would get incomplete data.
++         */
++        const int32_t chunk_mb = REXCVAR_GET(masseffect_io_chunk_mb);
++        const size_t chunk = chunk_mb > 0 ? static_cast<size_t>(chunk_mb) * 1024u * 1024u : span;
++        while (read < span) {
++          size_t n = 0;
++          const size_t requests = std::min(chunk, span - read);
++          if (!fh->Read(b * kBlockCache + read, tmp.data() + read, requests, &n)) {
++            if (read == 0) {
++              return false;  // real error: let the usual path answer
++            }
++            break;
++          }
++          if (n == 0) {
++            break;  // end of file
++          }
++          read += n;
++        }
++        ++g_cache_failures;
++        g_cache_bytes_disk += read;
++        for (uint64_t k = b; k <= end; ++k) {
++          const size_t from = static_cast<size_t>(k - b) * kBlockCache;
++          if (from >= read) {
++            break;  // end of file
++          }
++          const size_t n = std::min(kBlockCache, read - from);
++          const uint64_t ck = (static_cast<uint64_t>(id) << 32) | k;
++          BlockCache& new_value = g_cache[ck];
++          new_value.data.assign(tmp.begin() + from, tmp.begin() + from + n);
++          g_cache_bytes += n;
++          TouchBlock(ck, new_value);
++        }
++      } catch (const std::bad_alloc&) {
++        const uint64_t had = g_cache_bytes >> 20;
++        g_cache_no_memory = true;
++        g_cache.clear();
++        g_cache_lru.clear();
++        g_cache_bytes = 0;
++        REXLOG_WARN("[io] RAM cache: out of memory, switching it off (it was at {} MB). The game keeps reading "
++                    "from disk as before",
++                    had);
++        return false;
++      }
++      PruneCache(limit);
++      it = g_cache.find(key);  // the insertion may have rebuilt the table
++      if (it == g_cache.end()) {
++        break;  // not even the first block had bytes: end of file
++      }
++    } else {
++      ++g_cache_hits;
++      TouchBlock(key, it->second);
++    }
++    const size_t inside = byte_offset + copied - static_cast<size_t>(b * kBlockCache);
++    if (inside >= it->second.data.size()) {
++      break;  // the block ends before the requested range: end of file
++    }
++    const size_t n = std::min(it->second.data.size() - inside, request - copied);
++    std::memcpy(buffer.data() + copied, it->second.data.data() + inside, n);
++    copied += n;
++    if (it->second.data.size() < kBlockCache) {
++      break;  // short block: no more file
++    }
++  }
++  g_cache_bytes_served += copied;
++  *out_bytes_read = copied;
++
++  const uint64_t laps = g_cache_hits + g_cache_failures;
++  if (laps >= g_cache_report + 200) {
++    g_cache_report = laps;
++    REXLOG_INFO("[io] RAM cache: {} blocks ({} MB of {}), {} served from RAM and {} from disk "
++                "({:.1f} % hits); {:.1f} MB delivered, {:.1f} read from the SD, {} blocks "
++                "evicted",
++                g_cache.size(), g_cache_bytes >> 20, REXCVAR_GET(masseffect_io_cache_mb), g_cache_hits,
++                g_cache_failures, laps ? 100.0 * double(g_cache_hits) / double(laps) : 0.0,
++                double(g_cache_bytes_served) / 1048576.0, double(g_cache_bytes_disk) / 1048576.0,
++                g_cache_evicted);
++  }
++  return true;
++}
++
++/*
++ * ================================================================================================
++ * The exact-range cache. See masseffect_io_ranges_mb above.
++ *
++ * The table is a vector and is scanned in full. This is deliberate: it was sized for a 32 MB cap
++ * and a 4 MB floor per entry, where at most eight entries fit and the linear search is eight
++ * integer comparisons (the current 64 MB cap and 256 KB floor allow up to 256). A hash map would
++ * only add a hash function, a rehash that invalidates references and a possible collision that
++ * would serve another file's data.
++ * ================================================================================================
++ */
++struct RangeEntry {
++  uint32_t id = 0;               // file (stable id per path, the same as IdOfPath)
++  uint64_t displacement = 0;   // where the read starts
++  uint32_t request = 0;           // how much the game asked for: part of the key, not a detail
++  // The bytes the disk returned. It can be shorter than `request` if the file ends earlier; it is
++  // stored as is and returned as is, which is what the disk would have answered.
++  std::shared_ptr<const std::vector<uint8_t>> data;
++  uint64_t usage = 0;              // for the LRU
++};
++
++std::mutex g_ranges_mutex;
++std::vector<RangeEntry> g_ranges;
++uint64_t g_ranges_usage = 0;
++uint64_t g_ranges_bytes = 0;
++bool g_ranges_no_memory = false;  // turned itself off for lack of RAM: not retried
++
++// Counters. Atomic so the periodic summary can read them without taking the lock.
++std::atomic<uint64_t> g_ranges_hits{0};
++std::atomic<uint64_t> g_ranges_failures{0};
++std::atomic<uint64_t> g_ranges_bytes_ram{0};
++std::atomic<uint64_t> g_ranges_bytes_disk{0};
++std::atomic<uint64_t> g_ranges_evictions{0};
++std::atomic<uint64_t> g_ranges_inputs{0};
++std::atomic<uint64_t> g_ranges_bytes_live{0};
++// Why something is not cached. Without this the cache could not be tuned: the counter said how
++// often it hit, but not whether the misses came from the floor, the ceiling or the load sweep.
++std::atomic<uint64_t> g_low_ranges_floor{0};     // reads skipped for being too small
++std::atomic<uint64_t> g_ranges_over_ceiling{0};    // skipped for being too large
++std::atomic<uint64_t> g_sequential_ranges{0};   // rejected as part of the load sweep
++std::atomic<uint64_t> g_sequential_ranges_mb{0};
++
++// Last byte read for each file, to detect the sequential sweep. Guarded by g_ranges_mutex.
++std::unordered_map<uint32_t, uint64_t> g_last_ranges_end;
++
++int64_t FloorBytes() {
++  const int64_t old_mb = REXCVAR_GET(masseffect_io_ranges_min_mb);
++  if (old_mb > 0) {
++    return old_mb * 1024 * 1024;  // an old toml sets it: honor it
++  }
++  return int64_t(REXCVAR_GET(masseffect_io_ranges_min_kb)) * 1024;
++}
++
++// Does this read go into the cache? Only the size decides; the constructor already took care of
++// the file being read-only when it gave (or did not give) it an id.
++bool EligibleRange(size_t request) {
++  const int64_t cap = int64_t(REXCVAR_GET(masseffect_io_ranges_mb)) * 1024 * 1024;
++  if (cap <= 0) {
++    return false;
++  }
++  const int64_t ceiling = int64_t(REXCVAR_GET(masseffect_io_ranges_max_mb)) * 1024 * 1024;
++  if (int64_t(request) < FloorBytes()) {
++    g_low_ranges_floor.fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  if (int64_t(request) > ceiling || int64_t(request) > cap) {
++    g_ranges_over_ceiling.fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  return true;
++}
++
++/*
++ * The level load sweep: large reads whose offset is exactly the end of the previous read of the
++ * same file. Measured: 31 consecutive blocks of a large streaming file of exactly 4 MB, each read only once,
++ * filled the LRU with garbage before the race started (the first hit came 100 s after the start).
++ *
++ * Bounded so as not to drop anything that is reread: it only counts as a sweep if the read is also
++ * 4 MB or more. What the game rereads during a race is between 0.14 and 2.0 MB, so it never falls
++ * here. The end of every eligible read is recorded (including the first read of the sweep, which
++ * is stored: it is 1 block out of 31 and gets evicted on its own).
++ */
++constexpr uint64_t kMinSweep = uint64_t(4) << 20;
++
++bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
++  // Call with g_ranges_mutex held.
++  auto it = g_last_ranges_end.find(id);
++  const bool followed = it != g_last_ranges_end.end() && it->second == displacement;
++  g_last_ranges_end[id] = displacement + request;
++  return followed && request >= kMinSweep;
++}
++
++/*
++ * Looks up the exact range. Returns the buffer, or nullptr if it was not there.
++ *
++ * It returns a shared_ptr on purpose: the caller releases the lock before copying the megabytes,
++ * and while it copies another thread may evict this entry. With the shared_ptr that only removes
++ * the entry from the table; the bytes stay alive until the last reader releases them.
++ */
++std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
++                                                        uint32_t request) {
++  std::lock_guard lock(g_ranges_mutex);
++  for (auto& e : g_ranges) {
++    if (e.id == id && e.displacement == displacement && e.request == request) {
++      e.usage = ++g_ranges_usage;
++      return e.data;
++    }
++  }
++  return nullptr;
++}
++
++/*
++ * Stores what the disk just returned. Called after the read, with the lock released for the whole
++ * trip to the SD.
++ *
++ * The copy is done outside the lock: it is up to 12 MB of memcpy plus a heap allocation, and
++ * neither has any reason to block another thread that only wants to look at the table.
++ */
++void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8_t* data,
++                  size_t bytes) {
++  if (!bytes) {
++    return;
++  }
++  {
++    std::lock_guard lock(g_ranges_mutex);
++    if (g_ranges_no_memory) {
++      return;
++    }
++    // The load sweep does not go in. Decided here, before copying the megabytes.
++    if (IsSweepAndNote(id, displacement, request)) {
++      g_sequential_ranges.fetch_add(1, std::memory_order_relaxed);
++      g_sequential_ranges_mb.fetch_add(bytes, std::memory_order_relaxed);
++      return;
++    }
++  }
++
++  std::shared_ptr<std::vector<uint8_t>> copy;
++  try {
++    copy = std::make_shared<std::vector<uint8_t>>(data, data + bytes);
++  } catch (const std::bad_alloc&) {
++    // If the console does not have that RAM, the cache turns off and is not retried. The game keeps
++    // reading from disk as usual: it can never bring the process down for lack of memory.
++    uint64_t had = 0;
++    {
++      std::lock_guard lock(g_ranges_mutex);
++      had = g_ranges_bytes >> 20;
++      g_ranges_no_memory = true;
++      g_ranges.clear();
++      g_ranges_bytes = 0;
++    }
++    g_ranges_inputs.store(0, std::memory_order_relaxed);
++    g_ranges_bytes_live.store(0, std::memory_order_relaxed);
++    REXLOG_WARN("[io] range cache: out of memory, switching it off (it was at {} MB). The game keeps reading "
++                "from disk as before",
++                had);
++    return;
++  }
++
++  const size_t cap = size_t(REXCVAR_GET(masseffect_io_ranges_mb)) * 1024u * 1024u;
++  std::lock_guard lock(g_ranges_mutex);
++  for (const auto& e : g_ranges) {
++    if (e.id == id && e.displacement == displacement && e.request == request) {
++      return;  // another thread asked for the same range and got there first: its copy is just as good
++    }
++  }
++  RangeEntry& new_entry = g_ranges.emplace_back();
++  new_entry.id = id;
++  new_entry.displacement = displacement;
++  new_entry.request = request;
++  new_entry.data = std::move(copy);
++  new_entry.usage = ++g_ranges_usage;
++  g_ranges_bytes += bytes;
++
++  // LRU: evict the oldest until it fits. The entry just added has the highest use count, so it is
++  // never the one evicted.
++  while (g_ranges_bytes > cap && g_ranges.size() > 1) {
++    size_t old = 0;
++    for (size_t i = 1; i < g_ranges.size(); ++i) {
++      if (g_ranges[i].usage < g_ranges[old].usage) {
++        old = i;
++      }
++    }
++    g_ranges_bytes -= g_ranges[old].data->size();
++    g_ranges.erase(g_ranges.begin() + static_cast<ptrdiff_t>(old));
++    g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
++  }
++  g_ranges_inputs.store(g_ranges.size(), std::memory_order_relaxed);
++  g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
++}
++}  // namespace
++
++StatsRanges ReadStatsRanges() {
++  StatsRanges e;
++  e.hits = g_ranges_hits.load(std::memory_order_relaxed);
++  e.failures = g_ranges_failures.load(std::memory_order_relaxed);
++  e.bytes_ram = g_ranges_bytes_ram.load(std::memory_order_relaxed);
++  e.bytes_disk = g_ranges_bytes_disk.load(std::memory_order_relaxed);
++  e.inputs = g_ranges_inputs.load(std::memory_order_relaxed);
++  e.bytes_live = g_ranges_bytes_live.load(std::memory_order_relaxed);
++  e.cap_drops = g_ranges_evictions.load(std::memory_order_relaxed);
++  e.low_floor = g_low_ranges_floor.load(std::memory_order_relaxed);
++  e.over_ceiling = g_ranges_over_ceiling.load(std::memory_order_relaxed);
++  e.sequential = g_sequential_ranges.load(std::memory_order_relaxed);
++  e.sequential_bytes = g_sequential_ranges_mb.load(std::memory_order_relaxed);
++  e.floor_kb = uint64_t(FloorBytes() / 1024);
++  const int32_t cap = REXCVAR_GET(masseffect_io_ranges_mb);
++  e.cap_mb = cap > 0 ? uint64_t(cap) : 0;
++  {
++    std::lock_guard lock(g_ranges_mutex);
++    e.no_memory = g_ranges_no_memory;
++  }
++  return e;
++}
++
++StatsWindow ReadStatsWindow() {
++  StatsWindow e;
++  e.hits = g_hits.load(std::memory_order_relaxed);
++  e.filled = g_filled.load(std::memory_order_relaxed);
++  e.direct = g_direct.load(std::memory_order_relaxed);
++  e.bytes_ram = g_bytes_ram.load(std::memory_order_relaxed);
++  int64_t live = g_live_windows.load(std::memory_order_relaxed);
++  e.live_windows = live > 0 ? static_cast<uint64_t>(live) : 0;
++  return e;
++}
++
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 19-19 theirs 606-646
+-    : File(file_access, entry), file_handle_(std::move(file_handle)) {}
++    : File(file_access, entry), file_handle_(std::move(file_handle)) {
++  // The window is decided once, at open time. Conditions: there is a handle (it is not a directory),
++  // the device is read-only, the file was not opened for writing and the cvar allows it.
++  const int32_t kb = REXCVAR_GET(masseffect_io_window_kb);
++  const bool wants_write =
++      (file_access & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
++                      FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
++  /*
++   * The RAM cache, with the same conditions as the window except that it has its own cvar. The id
++   * is requested once, at open time, so the path map is not touched on every read.
++   *
++   * The same id serves both caches, the block one (off) and the range one. That the device is
++   * read-only and the file was not opened for writing is checked here and only here: that is why
++   * neither cache can ever touch a save or a profile, where the bytes change underneath us and
++   * serving a stale copy would mean a corrupt save.
++   */
++  if (file_handle_ && entry && entry->is_read_only() && !wants_write &&
++      (REXCVAR_GET(masseffect_io_cache_mb) > 0 || REXCVAR_GET(masseffect_io_ranges_mb) > 0)) {
++    cache_id_ = IdOfPath(entry->path());
++  }
++  // Block cache for streamed packages (block_cache.cpp, docs/streaming-io.md). Same read-only
++  // condition: saves and profiles never get an id. 0 when the cache and its ghost are off.
++  if (file_handle_ && entry && entry->is_read_only() && !wants_write) {
++    bcache_id_ = block_cache::Register(entry->path(), entry->host_path(), entry->size());
++  }
++  // Startup trace / preload (startup_trace.cpp): same read-only condition, so saves and profiles
++  // are never recorded or served from the preload store.
++  if (file_handle_ && entry && entry->is_read_only() && !wants_write) {
++    trace_tag_ = startup_trace::OnOpen(static_cast<HostPathDevice*>(entry->device()), entry->path());
++  }
++  if (file_handle_ && kb > 0 && entry && entry->is_read_only() && !wants_write) {
++    const int64_t max = REXCVAR_GET(masseffect_io_windows_max);
++    if (g_live_windows.fetch_add(1, std::memory_order_relaxed) < max) {
++      window_size_ = static_cast<size_t>(kb) * 1024u;
++      active_window_ = true;
++      counted_window_ = true;
++    } else {
++      g_live_windows.fetch_sub(1, std::memory_order_relaxed);
++    }
++  }
++}
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 21-21 theirs 648-652
+-HostPathFile::~HostPathFile() = default;
++HostPathFile::~HostPathFile() {
++  if (counted_window_) {
++    g_live_windows.fetch_sub(1, std::memory_order_relaxed);
++  }
++}
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 29-28 theirs 789-792
++  // No handle means a directory (see HostPathEntry::Open). A directory is enumerated, not read.
++  if (!file_handle_) {
++    return X_STATUS_FILE_IS_A_DIRECTORY;
++  }
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 33-33 theirs 797-807
+-  if (file_handle_->Read(byte_offset, buffer.data(), buffer.size(), out_bytes_read)) {
++  const size_t request = buffer.size();
++  // Records the read (record mode) or serves it from the preload store (preload mode).
++  if (trace_tag_ && startup_trace::OnRead(trace_tag_, byte_offset, buffer, out_bytes_read)) {
++    if (startup_trace::VerifyEnabled()) {
++      std::vector<uint8_t> check(request);
++      size_t n = 0;
++      const bool read = file_handle_->Read(byte_offset, check.data(), request, &n);
++      startup_trace::ReportVerify(trace_tag_, byte_offset, request,
++                                  read && n == *out_bytes_read &&
++                                      std::memcmp(check.data(), buffer.data(), n) == 0);
++    }
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 35-36 theirs 809-808
+-  } else {
+-    return X_STATUS_END_OF_FILE;
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 38-37 theirs 810-901
++  /*
++   * Block cache (masseffect_io_bcache_mb, off by default). Before the window and the range cache:
++   * it covers every request size up to masseffect_io_bcache_max_request_kb, and when it answers
++   * nothing else runs. When it does not answer (off, ghost only, too large, past the end of the
++   * file, SD error) the guest's buffer is filled by the usual path below as if it had not existed.
++   */
++  if (bcache_id_ && request) {
++    size_t served = 0;
++    if (block_cache::Read(bcache_id_, file_handle_.get(), buffer, byte_offset, &served)) {
++      *out_bytes_read = served;
++      return X_STATUS_SUCCESS;
++    }
++  }
++  if (active_window_ && request && request <= window_size_ / kSubmissionMaxFraction) {
++    // The request falls entirely within what is already in RAM.
++    if (window_bytes_ && byte_offset >= window_start_ &&
++        byte_offset + request <= window_start_ + window_bytes_) {
++      std::memcpy(buffer.data(), window_.data() + (byte_offset - window_start_), request);
++      *out_bytes_read = request;
++      ++window_hits_;
++      g_hits.fetch_add(1, std::memory_order_relaxed);
++      g_bytes_ram.fetch_add(request, std::memory_order_relaxed);
++      return X_STATUS_SUCCESS;
++    }
++
++    X_STATUS state = X_STATUS_SUCCESS;
++    const bool served = FillWindow(byte_offset, request, buffer, out_bytes_read, &state);
++
++    /*
++     * Audit. Each fill is a 256 KB read from the SD that only pays off if hits follow. If after
++     * 8 fills this file has not given at least one hit per fill, the game is not reading it
++     * sequentially and the window is pure cost: it is turned off for this file. This prevents a
++     * repeat of the measured case where 4.1 MB of SD reads served 0.3 MB without anyone noticing.
++     */
++    if (active_window_ && filled_window_ >= 8 && window_hits_ < filled_window_) {
++      active_window_ = false;
++      window_bytes_ = 0;
++      window_.clear();
++      window_.shrink_to_fit();
++    }
++
++    if (served) {
++      return state;
++    }
++    // If it could not, it falls through to the usual path below.
++  }
++
++  /*
++   * The exact-range cache, before going to disk. See masseffect_io_ranges_mb.
++   *
++   * It is the only thing between the game and the SD for large reads: the zone pack that the game
++   * releases on leaving and asks for again on entering, byte for byte, at the same place and with
++   * the same size. Those rereads are the ones that block for 11 to 140 ms in the middle of a lap.
++   */
++  const bool eligible_range = cache_id_ && EligibleRange(request);
++  if (eligible_range) {
++    // The lock only lasts as long as the table lookup; the memcpy happens outside it, and the
++    // shared_ptr keeps the data alive even if another thread evicts this entry while we copy.
++    if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
++      const size_t n = std::min(data->size(), request);
++      std::memcpy(buffer.data(), data->data(), n);
++      *out_bytes_read = n;
++      g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
++      g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
++      return X_STATUS_SUCCESS;
++    }
++  }
++
++  // The RAM cache, before going to disk. See masseffect_io_cache_mb: the game rereads the same data every
++  // lap, and those reads are what make a facade take a while to get its proper texture.
++  if (cache_id_ && request) {
++    size_t read = 0;
++    if (ReadWithCache(file_handle_.get(), cache_id_, buffer, byte_offset, &read)) {
++      *out_bytes_read = read;
++      return X_STATUS_SUCCESS;
++    }
++  }
++
++  g_direct.fetch_add(1, std::memory_order_relaxed);
++  const X_STATUS state = DirectRead(buffer, byte_offset, out_bytes_read);
++
++  /*
++   * And here what just arrived is stored. None of this happens with a shared lock held: the read
++   * above has already finished. That exact mistake (g_cache_mutex held inside the pread) is what
++   * made the block cache block the other threads without showing in any counter.
++   */
++  if (eligible_range && state == X_STATUS_SUCCESS && *out_bytes_read) {
++    g_ranges_failures.fetch_add(1, std::memory_order_relaxed);
++    g_ranges_bytes_disk.fetch_add(*out_bytes_read, std::memory_order_relaxed);
++    SaveRange(cache_id_, byte_offset, uint32_t(request), buffer.data(), *out_bytes_read);
++  }
++  return state;
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 42-41 theirs 906-908
++  if (!file_handle_) {
++    return X_STATUS_FILE_IS_A_DIRECTORY;
++  }
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 46-45 theirs 913-917
++
++  // Safety belt: a file being written cannot have a window. It should never get here with one (it is
++  // only enabled on read-only devices and without write access), but if it did, the window is dropped.
++  active_window_ = false;
++  window_bytes_ = 0;
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 55-54 theirs 927-929
++  if (!file_handle_) {
++    return X_STATUS_FILE_IS_A_DIRECTORY;
++  }
+
+### masseffect-nx/sdk/src/filesystem/devices/host_path_file.cpp
+@@ base 58-57 theirs 933-935
++
++  active_window_ = false;
++  window_bytes_ = 0;
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 14-13 theirs 14-14
++#include <chrono>  // present_wait_acquisition_in_cpu
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 19-18 theirs 20-20
++#include <string>
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 55-56 theirs 136-137
+-REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
+-                    "Allow mailbox present mode (triple buffering)");
++REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, REX_VULKAN_ALLOW_UNSYNCED_PRESENT_DEFAULT,
++                    "UI/Vulkan", "Allow mailbox present mode (triple buffering)");
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 137-136 theirs 461-463
++  }
++  if (acquire_fence_ != VK_NULL_HANDLE) {
++    dfn.vkDestroyFence(device, acquire_fence_, nullptr);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 160-159 theirs 487-495
++    return false;
++  }
++  // Acquire fence for present_wait_acquisition_in_cpu (unsignaled).
++  VkFenceCreateInfo fence_create_info;
++  fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++  fence_create_info.pNext = nullptr;
++  fence_create_info.flags = 0;
++  if (dfn.vkCreateFence(device, &fence_create_info, nullptr, &acquire_fence_) != VK_SUCCESS) {
++    REXLOG_ERROR("VulkanPresenter: could not create the acquisition fence");
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 193-192 theirs 529-538
++  /*
++   * First of all, stop the presentation thread.
++   *
++   * That thread calls PaintAndPresentImpl, which is ours. As soon as the body of this destructor
++   * starts running, this object stops being a valid VulkanPresenter, and by the time ~Presenter() is
++   * reached the implementation it would call no longer exists. So it is stopped and joined here,
++   * before touching anything at all. It is idempotent; ~Presenter() repeats it just in case.
++   */
++  ShutdownPaintThread();
++
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 209-208 theirs 555-561
++  /*
++   * With lazy sealing, the refresh fence is not armed on every frame, so the Shutdown below would
++   * have nothing to wait for. It is sealed and waited for now, before the guest images are destroyed
++   * (they are members of this class and go away right after this body). With the switch off this does
++   * nothing: there is nothing unsealed.
++   */
++  SealRefreshesAndWait();
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 964-963 theirs 1348-1362
++  // The anticipated acquisition semaphores, one more than Submissions (see presenter.h). They are
++  // created once and survive swapchain recreation; what does have to be invalidated here is the
++  // anticipated image, because it belonged to the old chain.
++  {
++    VkSemaphoreCreateInfo info{};
++    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++    for (VkSemaphore& sem : paint_context_.early_semaphores) {
++      if (sem == VK_NULL_HANDLE && dfn.vkCreateSemaphore(device, &info, nullptr, &sem) != VK_SUCCESS) {
++        sem = VK_NULL_HANDLE;  // without it, there is simply no anticipation
++      }
++    }
++    paint_context_.early_valid = false;
++    paint_context_.early_next = 0;
++  }
++
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1045-1044 theirs 1458-1497
++}
++
++void VulkanPresenter::SealRefreshesAndWait() {
++  if (!refreshes_no_seal_.exchange(false, std::memory_order_relaxed)) {
++    // Nothing is unsealed: either there has been no refresh since the last seal, or lazy sealing is
++    // off and every refresh already carried its own fence.
++    return;
++  }
++  /*
++   * It is the same empty submission as always, but paid only here. The queue is unique (Maxwell: NVK
++   * only exposes one graphics queue), so its fence covers everything submitted earlier in submission
++   * order, refreshes included:
++   * "Fence signal operations that are defined by vkQueueSubmit additionally include in the first
++   *  synchronization scope all commands that occur earlier in submission order."
++   * The queue lock is released before waiting on the fence: waiting with the lock held would block
++   * the painting thread for no reason.
++   */
++  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
++  uint64_t profile = PaintedNow();
++  {
++    VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
++        guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
++    {
++      const VulkanDevice::Queue::Acquisition queue_acquisition =
++          vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
++      profile = PaintedSpan(kChunkRefreshPadlock, profile);
++      if (dfn.vkQueueSubmit(queue_acquisition.queue(), 0, nullptr, fence_acqusition.fence()) !=
++          VK_SUCCESS) {
++        // Same as before: the refresh commands will still run, but this fence stays
++        // unsignaled and there is nothing to wait for. It is reported because here it is
++        // not a per-frame case but the seal that protects the image destruction.
++        REXLOG_ERROR("VulkanPresenter: Failed to submit the guest output refresh sealing fence");
++        fence_acqusition.SubmissionSucceededSignalFailed();
++      }
++    }
++    PaintedSpan(kChunkRefreshSend, profile);
++  }
++  // Now outside the fence scope, which on closing left it in the tracker's pending list with this
++  // submission's index: AwaitAll waits for exactly that one.
++  guest_output_image_refresher_submission_tracker_.AwaitAllSubmissionsCompletion();
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1063-1064 theirs 1516-1527
+-    guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+-        image_instance.last_refresher_submission);
++    if (SealedLazyActive()) {
++      /*
++       * With lazy sealing, this is where the empty submission is paid: only when the frontbuffer
++       * changes size and the image has to be dropped. It seals everything submitted to the queue up
++       * to this point, which includes the refreshes of this image (the queue is unique), so it covers
++       * the same as the per-image fence and more.
++       */
++      SealRefreshesAndWait();
++    } else {
++      guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
++          image_instance.last_refresher_submission);
++    }
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1087-1095 theirs 1550-1571
+-  image_instance.last_refresher_submission =
+-      guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
+-  // No need to make the refresher signal the fence by itself - signal it here
+-  // instead to have more control:
+-  // "Fence signal operations that are defined by vkQueueSubmit additionally
+-  //  include in the first synchronization scope all commands that occur earlier
+-  //  in submission order."
+-  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+-  {
++  if (SealedLazyActive()) {
++    /*
++     * Nothing is submitted per frame; it only records that there are unsealed refresh commands. It
++     * is recorded also when the refresh returned false, which is exactly the case in the comment
++     * above: even if it failed, it may have submitted commands that touch the image. The real seal
++     * (the same empty submission, plus its wait) is in SealRefreshesAndWait, which is called in
++     * the only two places where the image can be destroyed.
++     */
++    refreshes_no_seal_.store(true, std::memory_order_relaxed);
++  } else {
++    image_instance.last_refresher_submission =
++        guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
++    // No need to make the refresher signal the fence by itself - signal it here
++    // instead to have more control:
++    // "Fence signal operations that are defined by vkQueueSubmit additionally
++    //  include in the first synchronization scope all commands that occur earlier
++    //  in submission order."
++    const VulkanDevice::Functions& dfn = vulkan_device_->functions();
++    // This empty submit comes right after the refresh call and inside the "after" the game
++    // profile measures, and nothing else measured it. See the present_painted_profile comment; off,
++    // it costs nothing.
++    uint64_t profile = PaintedNow();
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1100-1099 theirs 1576-1576
++    profile = PaintedSpan(kChunkRefreshPadlock, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1104-1103 theirs 1581-1581
++    PaintedSpan(kChunkRefreshSend, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1326-1326 theirs 1829-1829
+-      std::max(kSubmissionCount, surface_capabilities.minImageCount);
++      std::max(kSubmissionCount + 1, surface_capabilities.minImageCount);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1409-1410 theirs 1912-1920
+-  if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
+-    REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain");
++  const VkResult create_result =
++      dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain);
++  if (create_result != VK_SUCCESS) {
++    // On the Switch, SURFACE_LOST (-1000000000) here means the WSI considers the NWindow's buffer ownership
++    // unknown ("poisoned") and refuses every new swapchain on it for the rest of the process.
++    REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain (VkResult {}, {}x{}, old swapchain {}); window: {}",
++                 int(create_result), swapchain_create_info.imageExtent.width,
++                 swapchain_create_info.imageExtent.height, old_swapchain != VK_NULL_HANDLE ? "yes" : "no",
++                 WindowFailuresForLog());
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1412-1411 theirs 1922-1940
++  }
++  // The mode with its name. The whole frame pacing depends on it, and a bare number in the log
++  // (2 = FIFO) cannot be understood at a glance.
++  const char* name_mode = "unknown";
++  switch (swapchain_create_info.presentMode) {
++    case VK_PRESENT_MODE_IMMEDIATE_KHR:
++      name_mode = "IMMEDIATE (interval 0)";
++      break;
++    case VK_PRESENT_MODE_MAILBOX_KHR:
++      name_mode = "MAILBOX";
++      break;
++    case VK_PRESENT_MODE_FIFO_KHR:
++      name_mode = "FIFO (vsync)";
++      break;
++    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
++      name_mode = "FIFO_RELAXED";
++      break;
++    default:
++      break;
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1415-1415 theirs 1944-1944
+-      "{}, presentation mode {}",
++      "{}, presentation mode {} ({}), {} images requested",
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1418-1418 theirs 1947-1948
+-      uint32_t(swapchain_create_info.presentMode));
++      uint32_t(swapchain_create_info.presentMode), name_mode,
++      swapchain_create_info.minImageCount);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1449-1448 theirs 1979-1986
++  // The anticipated acquisition semaphores. Nothing is in flight here anymore.
++  for (VkSemaphore& sem : early_semaphores) {
++    if (sem != VK_NULL_HANDLE) {
++      vulkan_device->functions().vkDestroySemaphore(vulkan_device->device(), sem, nullptr);
++      sem = VK_NULL_HANDLE;
++    }
++  }
++  early_valid = false;
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1541-1540 theirs 2166-2166
++  profile = PaintedSpan(kChunkWaitOldSend, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1569-1568 theirs 2195-2195
++  profile = PaintedSpan(kChunkResetPool, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1572-1574 theirs 2212-2224
+-  VkResult acquire_result =
+-      dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+-                                VK_NULL_HANDLE, &swapchain_image_index);
++  VkResult acquire_result = VK_SUCCESS;
++  if (paint_context_.early_valid && !acquisition_in_cpu) {
++    // It was already requested when presenting the previous frame and it was ready. Zero wait.
++    swapchain_image_index = paint_context_.early_image;
++    acquire_semaphore = paint_context_.early_semaphore;
++    paint_context_.early_valid = false;
++    ++paint_context_.early_hits;
++  } else {
++    ++paint_context_.early_failures;
++    acquire_result = dfn.vkAcquireNextImageKHR(
++        device, paint_context_.swapchain, UINT64_MAX, acquisition_in_cpu ? VK_NULL_HANDLE : acquire_semaphore,
++        acquisition_in_cpu ? acquire_fence : VK_NULL_HANDLE, &swapchain_image_index);
++  }
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1591-1591 theirs 2264-2266
+-          "dropped as the swapchain or the surface has become outdated");
++          "dropped as the swapchain or the surface has become outdated (acquire, VkResult {}); "
++          "window: {}",
++          int(acquire_result), WindowFailuresForLog());
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1594-1594 theirs 2269-2270
+-      REXLOG_ERROR("VulkanPresenter: Failed to acquire the swapchain image");
++      REXLOG_ERROR("VulkanPresenter: Failed to acquire the swapchain image (VkResult {}); window: {}",
++                   int(acquire_result), WindowFailuresForLog());
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1597-1596 theirs 2273-2295
++  if (transient_acquire_failures_) {
++    REXLOG_INFO("[presenter] acquire works again after {} dropped frame(s), same swapchain",
++                transient_acquire_failures_);
++    transient_acquire_failures_ = 0;
++  }
++  if (acquisition_in_cpu) {
++    // Here, on the presenter thread and without the queue lock, instead of inside the GPU channel.
++    const auto before = std::chrono::steady_clock::now();
++    dfn.vkWaitForFences(device, 1, &acquire_fence, VK_TRUE, UINT64_MAX);
++    dfn.vkResetFences(device, 1, &acquire_fence);
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
++    static uint64_t waits = 0;
++    static double ms_total = 0.0, ms_max = 0.0;
++    ++waits;
++    ms_total += ms;
++    ms_max = std::max(ms_max, ms);
++    if (waits % 600 == 0) {
++      REXLOG_INFO("[presenter] acquisition wait on the CPU: {} waits, mean {:.2f} ms, max {:.2f} ms",
++                  waits, ms_total / double(waits), ms_max);
++      ms_max = 0.0;
++    }
++  }
++  profile = PaintedSpan(kChunkAcquire, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1647-1646 theirs 2346-2346
++  profile = PaintedSpan(kChunkMailbox, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1720-1719 theirs 2420-2420
++      profile = PaintedSpan(kChunkRecordDescriptor, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1810-1809 theirs 2511-2511
++      profile = PaintedSpan(kChunkRecordIntermediate, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1843-1842 theirs 2545-2558
++            } else {
++              /*
++               * The `effects` hole. swapchain_format is declared in presenter.h as
++               * VK_FORMAT_UNDEFINED and nothing in the whole tree wrote it (it was only read
++               * here above). With the chain in format 37 (R8G8B8A8_UNORM), UNDEFINED != 37 was
++               * always true, so from the second frame on every paint did:
++               *   AwaitSubmissionCompletion -> vkWaitForFences(UINT64_MAX) on the GPU
++               *   vkDestroyPipeline + vkCreateGraphicsPipelines (without a VkPipelineCache)
++               * per frame, with the chain created only once in the whole session. Recording
++               * the format keeps the pipeline alive until the format really changes.
++               */
++              swapchain_effect_pipeline.swapchain_format =
++                  paint_context_.swapchain_render_pass_format;
++              ++g_painted_redone_pipelines;
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 1847-1846 theirs 2563-2563
++      profile = PaintedSpan(kChunkRecordPipeline, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2113-2112 theirs 2830-2831
++  profile = PaintedSpan(kChunkRecordEffects, profile);
++
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2157-2156 theirs 2876-2876
++  profile = PaintedSpan(kChunkRecord, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2181-2183 theirs 2901-2904
+-  submit_info.waitSemaphoreCount = 1;
+-  submit_info.pWaitSemaphores = &acquire_semaphore;
+-  submit_info.pWaitDstStageMask = &acquire_semaphore_wait_stage;
++  // With present_wait_acquisition_in_cpu the image is already available: no wait semaphore.
++  submit_info.waitSemaphoreCount = acquisition_in_cpu ? 0 : 1;
++  submit_info.pWaitSemaphores = acquisition_in_cpu ? nullptr : &acquire_semaphore;
++  submit_info.pWaitDstStageMask = acquisition_in_cpu ? nullptr : &acquire_semaphore_wait_stage;
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2197-2196 theirs 2918-2918
++    profile = PaintedSpan(kChunkPrepareSend, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2201-2200 theirs 2923-2923
++      profile = PaintedSpan(kChunkPadlockSend, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2229-2228 theirs 2952-2952
++  profile = PaintedSpan(kChunkSend, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2243-2242 theirs 2967-2967
++    profile = PaintedSpan(kChunkPadlockPresent, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2244-2243 theirs 2969-2969
++    profile = PaintedSpan(kChunkPresent, profile);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2245-2244 theirs 2971-3014
++  /*
++   * Request the next frame's image right now, with a zero timeout.
++   *
++   * If the compositor has a free one we keep it and the next frame waits for nothing. If not,
++   * vkAcquireNextImageKHR returns VK_NOT_READY immediately and nothing at all happens: the next frame
++   * requests it with a wait, as always. That is why this cannot make the bad case worse, only the good
++   * case better.
++   *
++   * The semaphore has to be one of ours and not the Submission's: that one is waited on by its
++   * frame's submit and may still be in flight.
++   */
++  if ((present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) && !acquisition_in_cpu &&
++      !paint_context_.early_valid) {
++    const uint32_t slot = paint_context_.early_next;
++    const VkSemaphore semaphore = paint_context_.early_semaphores[slot];
++    if (semaphore != VK_NULL_HANDLE) {
++      uint32_t early_index = 0;
++      const VkResult r = dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, 0, semaphore,
++                                                   VK_NULL_HANDLE, &early_index);
++      if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
++        paint_context_.early_image = early_index;
++        paint_context_.early_semaphore = semaphore;
++        paint_context_.early_valid = true;
++        paint_context_.early_next =
++            (slot + 1) % uint32_t(paint_context_.early_semaphores.size());
++      }
++      // VK_NOT_READY or VK_TIMEOUT: there was no free image and the semaphore stays untouched. Nothing
++      // to clean up; the next frame will request it with a wait.
++    }
++  }
++  profile = PaintedSpan(kChunkAnticipate, profile);
++  {
++    static uint64_t last = 0;
++    const uint64_t total = paint_context_.early_hits + paint_context_.early_failures;
++    if (total >= last + 600) {
++      last = total;
++      REXLOG_INFO("[presenter] early acquisition: {} of {} frames without waiting ({:.1f} %)",
++                  paint_context_.early_hits, total,
++                  100.0 * double(paint_context_.early_hits) / double(total));
++    }
++  }
++  PaintedSpan(kChunkClosing, profile);
++  PaintedDumpIfTouches(PaintContext::kSubmissionCount);
++
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2262-2262 theirs 3032-3034
+-          "dropped as the swapchain or the surface has become outdated");
++          "dropped as the swapchain or the surface has become outdated (present, VkResult {}, "
++          "image {}); window: {}",
++          int(present_result), swapchain_image_index, WindowFailuresForLog());
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_presenter.cpp
+@@ base 2267-2267 theirs 3039-3040
+-      REXLOG_ERROR("VulkanPresenter: Failed to present the swapchain image");
++      REXLOG_ERROR("VulkanPresenter: Failed to present the swapchain image (VkResult {}); window: {}",
++                   int(present_result), WindowFailuresForLog());
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 13-12 theirs 13-16
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 14-13 theirs 18-26
++#include <deque>
++#include <fstream>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <set>
++#include <system_error>
++#include <thread>
++#include <vector>
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 23-22 theirs 36-41
++#include <rex/cvar.h>
++#include <rex/filesystem.h>
++
++#if defined(__aarch64__) && !REX_ARCH_AMD64
++#include <arm_neon.h>
++#endif
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 38-37 theirs 80-303
++
++REXCVAR_DEFINE_INT32(audio_dump_xma_s, 0, "Audio",
++                     "Diagnostic: seconds of each XMA context that are saved to "
++                     "xma_<context>_frames/output_<hz>.wav next to the executable; 0 = none");
++REXCVAR_DEFINE_INT32(audio_dump_xma_from_s, 0, "Audio",
++                     "Diagnostic: seconds after the first XMA audio before starting to dump");
++REXCVAR_DEFINE_INT32(audio_dump_xma_contexts, 12, "Audio",
++                     "Diagnostic: maximum number of XMA contexts that are dumped");
++REXCVAR_DEFINE_INT32(audio_dump_xma_mb, 32, "Audio",
++                     "Diagnostic: maximum MB of accumulated XMA audio not yet written");
++REXCVAR_DEFINE_INT32(audio_dump_xma_min_s, 2, "Audio",
++                     "Diagnostic: minimum seconds of an XMA sound that are saved when it ends");
++
++namespace {
++
++// Robotic audio diagnostic: 16-bit big-endian PCM of an XMA context, kept in memory until the
++// requested seconds are collected, then written as a little-endian WAV in one go.
++struct XmaDump {
++  uint32_t frequency = 0;
++  uint32_t channels = 0;
++  std::vector<int16_t> samples;
++  bool written = false;
++  uint32_t sequence = 0;  // segment number in the file name
++};
++
++std::mutex dump_xma_mutex;
++std::map<std::pair<uint32_t, int>, XmaDump> dumped_xma;  // (context, 0 frames / 1 output)
++uint32_t dumped_files_xma = 0;
++uint32_t dumped_sequence_xma = 0;
++uint32_t recorded_xma = 0;
++size_t accumulated_samples_xma = 0;  // total of the dumps not yet written
++// Contexts currently accumulating (at most audio_dump_xma_contexts): with all of them at once
++// the memory cap filled up and none got written.
++std::set<uint32_t> dumped_contexts_xma;
++bool dump_xma_with_clock = false;
++std::chrono::steady_clock::time_point dump_xma_start;
++
++// Written on a separate thread: on the Switch SD the file can take a while, and the caller holds
++// the context lock on the game's audio thread.
++void WriteDumpXmaInThread(uint32_t context, int type, const XmaDump& v) {
++  const std::string number = std::to_string(context);
++  const auto path = rex::filesystem::GetExecutableFolder() /
++                    ("xma_" + std::string(number.size() < 3 ? 3 - number.size() : 0, '0') + number + "_" +
++                     std::to_string(v.sequence) + (type ? "_output_" : "_frames_") +
++                     std::to_string(v.frequency) + ".wav");
++  std::ofstream file(path, std::ios::binary | std::ios::trunc);
++  if (!file) {
++    return;
++  }
++  const uint32_t bytes = uint32_t(v.samples.size() * 2);
++  const auto u32 = [&](uint32_t x) { file.write(reinterpret_cast<const char*>(&x), 4); };
++  const auto u16 = [&](uint16_t x) { file.write(reinterpret_cast<const char*>(&x), 2); };
++  file.write("RIFF", 4);
++  u32(36 + bytes);
++  file.write("WAVEfmt ", 8);
++  u32(16);
++  u16(1);  // PCM
++  u16(uint16_t(v.channels));
++  u32(v.frequency);
++  u32(v.frequency * v.channels * 2);
++  u16(uint16_t(v.channels * 2));
++  u16(16);
++  file.write("data", 4);
++  u32(bytes);
++  file.write(reinterpret_cast<const char*>(v.samples.data()), bytes);
++  REXAPU_INFO("XMA: dump {} of context {}: {} samples at {} Hz, {} channels",
++              type ? "of output" : "of frames", context, v.samples.size() / v.channels,
++              v.frequency, v.channels);
++}
++
++// Dumps are written on a single thread that lives until the process ends: on the Switch SD a file
++// can take seconds and the game's audio thread must not wait for that. There is no thread per file:
++// on the Switch, std::thread::detach() threw std::system_error (the writer thread had already
++// finished) and the game closed. If the thread cannot be created, the file is written immediately.
++class DumpedWriter {
++ public:
++  static void Enqueue(std::function<void()> work) {
++    static DumpedWriter* const writer = Create();  // never destroyed
++    if (!writer) {
++      work();
++      return;
++    }
++    {
++      std::lock_guard<std::mutex> latch(writer->mutex_);
++      writer->queue_.push_back(std::move(work));
++    }
++    writer->warning_.notify_one();
++  }
++
++ private:
++  DumpedWriter() : thread_([this]() { Loop(); }) {}
++
++  static DumpedWriter* Create() {
++    try {
++      return new DumpedWriter();
++    } catch (const std::system_error&) {
++      return nullptr;
++    }
++  }
++
++  void Loop() {
++    for (;;) {
++      std::function<void()> work;
++      {
++        std::unique_lock<std::mutex> latch(mutex_);
++        warning_.wait(latch, [this]() { return !queue_.empty(); });
++        work = std::move(queue_.front());
++        queue_.pop_front();
++      }
++      work();
++    }
++  }
++
++  std::mutex mutex_;
++  std::condition_variable warning_;
++  std::deque<std::function<void()>> queue_;
++  std::thread thread_;  // last: it starts with the other members already constructed
++};
++
++void WriteDumpXma(uint32_t context, int type, XmaDump& v) {
++  XmaDump copy;
++  copy.frequency = v.frequency;
++  copy.channels = v.channels;
++  copy.sequence = v.sequence;
++  copy.samples = std::move(v.samples);
++  DumpedWriter::Enqueue([context, type, copy = std::move(copy)]() {
++    WriteDumpXmaInThread(context, type, copy);
++  });
++}
++
++void DumpXma(uint32_t context, int type, uint32_t frequency, uint32_t channels, const uint8_t* be,
++               size_t bytes) {
++  const int32_t seconds = REXCVAR_GET(audio_dump_xma_s);
++  if (seconds <= 0 || !frequency || !channels) {
++    return;
++  }
++  std::lock_guard<std::mutex> latch(dump_xma_mutex);
++  if (!dump_xma_with_clock) {
++    dump_xma_with_clock = true;
++    dump_xma_start = std::chrono::steady_clock::now();
++  }
++  if (std::chrono::steady_clock::now() - dump_xma_start <
++      std::chrono::seconds(std::max(REXCVAR_GET(audio_dump_xma_from_s), 0))) {
++    return;
++  }
++  if (dumped_files_xma >= 2 * uint32_t(std::max(REXCVAR_GET(audio_dump_xma_contexts), 0))) {
++    return;
++  }
++  if (const auto written = dumped_xma.find({context, type});
++      written != dumped_xma.end() && written->second.written) {
++    return;
++  }
++  if (!dumped_contexts_xma.count(context)) {
++    if (dumped_contexts_xma.size() >=
++        size_t(std::max(REXCVAR_GET(audio_dump_xma_contexts), 0))) {
++      return;
++    }
++    dumped_contexts_xma.insert(context);
++  }
++  XmaDump& v = dumped_xma[{context, type}];
++  if (!v.samples.empty() && (v.frequency != frequency || v.channels != channels)) {
++    // A different format in the same context: start over.
++    accumulated_samples_xma -= v.samples.size();
++    v.samples = std::vector<int16_t>();
++  }
++  if (v.samples.empty() && type == 0 && recorded_xma < 64) {
++    ++recorded_xma;
++    REXAPU_INFO("XMA: context {} with audio at {} Hz, {} channels", context, frequency, channels);
++  }
++  if (v.samples.empty()) {
++    v.sequence = ++dumped_sequence_xma;
++  }
++  v.frequency = frequency;
++  v.channels = channels;
++  const size_t cap = size_t(std::max(REXCVAR_GET(audio_dump_xma_mb), 1)) * (1024 * 1024 / 2);
++  if (accumulated_samples_xma + bytes / 2 > cap) {
++    // It does not fit: this context starts over so the dump has no gap.
++    accumulated_samples_xma -= v.samples.size();
++    v.samples = std::vector<int16_t>();
++    return;
++  }
++  accumulated_samples_xma += bytes / 2;
++  for (size_t i = 0; i + 1 < bytes; i += 2) {
++    v.samples.push_back(int16_t(uint16_t((uint16_t(be[i]) << 8) | be[i + 1])));
++  }
++  if (v.samples.size() >= size_t(seconds) * frequency * channels) {
++    ++dumped_files_xma;
++    v.written = true;
++    accumulated_samples_xma -= v.samples.size();
++    WriteDumpXma(context, type, v);  // takes the samples
++    v.samples = std::vector<int16_t>();
++    const auto other = dumped_xma.find({context, 1 - type});
++    if (other == dumped_xma.end() || other->second.written) {
++      dumped_contexts_xma.erase(context);  // it has written its part: frees its slot
++    }
++  }
++}
++
++// Another sound in the context: what was accumulated is no longer continuous with what follows.
++void ResetDumpXma(uint32_t context) {
++  if (REXCVAR_GET(audio_dump_xma_s) <= 0) {
++    return;
++  }
++  std::lock_guard<std::mutex> latch(dump_xma_mutex);
++  for (int type = 0; type < 2; ++type) {
++    const auto it = dumped_xma.find({context, type});
++    if (it != dumped_xma.end() && !it->second.written) {
++      XmaDump& v = it->second;
++      accumulated_samples_xma -= v.samples.size();
++      // The sound has ended: if it is long enough it is saved as a segment.
++      const size_t min = size_t(std::max(REXCVAR_GET(audio_dump_xma_min_s), 1)) *
++                            std::max<uint32_t>(v.frequency, 1) * std::max<uint32_t>(v.channels, 1);
++      if (v.frequency && v.samples.size() >= min &&
++          dumped_files_xma < 2 * uint32_t(std::max(REXCVAR_GET(audio_dump_xma_contexts), 0))) {
++        ++dumped_files_xma;
++        WriteDumpXma(context, type, v);
++      }
++      dumped_xma.erase(it);
++    }
++  }
++  dumped_contexts_xma.erase(context);  // the sound has ended: frees its slot
++}
++
++}  // namespace
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 42-41 theirs 308-352
++
++namespace {
++
++/*
++ * Fork fix (audio_xma_loop_zero_end_off). XMA_CONTEXT_DATA.loop_start / loop_end are the bit offsets, from the
++ * start of the input buffer and counting the 32-bit packet headers, of the frames that hold the loop start and
++ * loop end samples (XMA_LOOP_DATA LoopStartOffset / LoopEndOffset in the XDK's xma2defs.h); loop_count 255 is
++ * XAUDIO2_LOOP_INFINITE / XMA_INFINITE_LOOP, 0 is no loop. A frame never starts inside a packet header, so an end
++ * offset below 32 matches no frame and the hardware never takes that loop. ME1's voices program loop count 255
++ * with start = end = 0 on ordinary sounds (XAudio2 loops a whole buffer by resubmitting it: several of those
++ * contexts show both input buffers valid with the same packet count). Upstream Xenia clamps the offsets to 32,
++ * which turns the first frame of every buffer into the loop end: canary (UpdateLoopStatus before the decode)
++ * only cuts that frame to loop_subframe_end + 1 subframes, but this fork jumps back after decoding the loop end
++ * frame without advancing, so it decoded frame 0 and emitted its first subframe forever.
++ *
++ * Returns whether the context has an active loop; *loop_end gets the end offset to compare with the read offset.
++ */
++bool ActiveLoopEnd(const XMA_CONTEXT_DATA& data, uint32_t* loop_end) {
++  if (data.loop_count == 0) {
++    return false;
++  }
++  if (data.loop_end < XmaContext::kBitsPerPacketHeader && REXCVAR_GET(audio_xma_loop_zero_end_off)) {
++    return false;
++  }
++  *loop_end = std::max(XmaContext::kBitsPerPacketHeader, uint32_t(data.loop_end));
++  return true;
++}
++
++// audio_xma_diag: once per context and sound (the decoder state reset clears it), at most 50 lines per run.
++void NoteLoopDisabled(uint32_t context, const XMA_CONTEXT_DATA& data, bool* reported) {
++  if (*reported || !REXCVAR_GET(audio_xma_diag) || data.loop_count == 0 ||
++      data.loop_end >= XmaContext::kBitsPerPacketHeader || !REXCVAR_GET(audio_xma_loop_zero_end_off) ||
++      data.input_buffer_read_offset != XmaContext::kBitsPerPacketHeader) {
++    return;
++  }
++  *reported = true;
++  static std::atomic<uint32_t> lines{0};
++  if (lines.fetch_add(1, std::memory_order_relaxed) < 50) {
++    REXLOG_INFO("[xma] loop off: context {} has loop count {} with start {} end {} (below the first frame): "
++                "decoded as no loop (audio_xma_loop_zero_end_off); the old path would loop frame 0 here",
++                context, uint32_t(data.loop_count), uint32_t(data.loop_start), uint32_t(data.loop_end));
++  }
++}
++
++}  // namespace
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 95-94 theirs 406-522
++/*
++ * Fork addition: silence watchdog, measurement only.
++ *
++ * In one recording, after braking in a corner, the engine acceleration sound takes ~2.5 s to come
++ * back, coinciding with a zone load. If the voice that goes quiet is XMA, it shows here: every time
++ * the game enables the context with an output buffer pending and the pass produces no PCM, a silence
++ * starts (or continues); when it produces again, if the silence lasted 50 ms or more, a log line
++ * gives the context, how long it lasted, how many empty passes there were and why (1 only flush
++ * without subframes, 2 no input, 3 no progress, 4 error). Contexts that never sound again (end of a
++ * sound) write nothing. It does not change anything that is decoded. At most 200 lines per run.
++ */
++void XmaContext::NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT_DATA& data) {
++  static std::atomic<uint32_t> lines{0};
++  const auto now = std::chrono::steady_clock::now();
++  if (!produced) {
++    if (!in_silence_) {
++      in_silence_ = true;
++      silence_from_ = now;
++      passed_silence_ = 0;
++      stall_reported_ = false;
++    }
++    ++passed_silence_;
++    silence_reason_ = reason;
++    // audio_xma_diag: the game still kicks this context (it expects PCM) but nothing has come out for
++    // a second. While that lasts the voice reading this context may keep rendering its last block,
++    // which is a constant buzz at sample_rate / 128 (344.5 Hz for 44.1 kHz). Once per silence.
++    if (!stall_reported_ && REXCVAR_GET(audio_xma_diag) && now - silence_from_ >= std::chrono::seconds(1)) {
++      stall_reported_ = true;
++      REX_XMA_PERF_ADD(57, 1);
++      static std::atomic<uint32_t> stall_lines{0};
++      if (stall_lines.fetch_add(1, std::memory_order_relaxed) < 100) {
++        char state[512];
++        DescribeState(data, state, sizeof(state));
++        REXLOG_INFO("[xma] stall: context {} kicked {} times in {} ms without producing (last reason {}: 1 flush "
++                    "only, 2 no input, 3 no progress, 4 error); {}",
++                    id_, passed_silence_,
++                    int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - silence_from_).count()),
++                    reason, state);
++      }
++    }
++    return;
++  }
++  if (!in_silence_) {
++    return;
++  }
++  in_silence_ = false;
++  const double ms = std::chrono::duration<double, std::milli>(now - silence_from_).count();
++  if (ms >= 50.0 && lines.fetch_add(1, std::memory_order_relaxed) < 200) {
++    REXLOG_INFO("[xma] silence: context {} spent {:.0f} ms without producing and plays again ({} empty passes, "
++                "last reason {}: 1 flush only, 2 no input, 3 no progress, 4 error; inputs {}{}, current buffer {}, "
++                "loops {})",
++                id_, ms, passed_silence_, silence_reason_, uint32_t(data.input_buffer_0_valid),
++                uint32_t(data.input_buffer_1_valid), uint32_t(data.current_buffer), uint32_t(data.loop_count));
++  }
++}
++
++void XmaContext::DescribeState(const XMA_CONTEXT_DATA& data, char* out, size_t size) const {
++  std::snprintf(out, size,
++                "rate id %u, %s, inputs %u%u (packets %u/%u), current buffer %u, read offset %u bits, output "
++                "valid %u, blocks %u (read %u, write %u), padding %u, subframe decode count %u, loop count %u "
++                "start %u end %u subframe skip %u end %u, error %u, pending subframes %u",
++                uint32_t(data.sample_rate), data.is_stereo ? "stereo" : "mono",
++                uint32_t(data.input_buffer_0_valid), uint32_t(data.input_buffer_1_valid),
++                uint32_t(data.input_buffer_0_packet_count), uint32_t(data.input_buffer_1_packet_count),
++                uint32_t(data.current_buffer), uint32_t(data.input_buffer_read_offset),
++                uint32_t(data.output_buffer_valid), uint32_t(data.output_buffer_block_count),
++                uint32_t(data.output_buffer_read_offset), uint32_t(data.output_buffer_write_offset),
++                uint32_t(data.output_buffer_padding), uint32_t(data.subframe_decode_count),
++                uint32_t(data.loop_count), uint32_t(data.loop_start), uint32_t(data.loop_end),
++                uint32_t(data.loop_subframe_skip), uint32_t(data.loop_subframe_end), uint32_t(data.error_status),
++                uint32_t(current_frame_remaining_subframes_));
++}
++
++/*
++ * Fork addition (audio_xma_diag), measurement only. The 2026-10-08 captures carry a constant comb at
++ * exactly 44100/128 Hz: one 128-sample block of a 44.1 kHz mono voice repeated for tens of seconds.
++ * If this decoder is what writes the same block again and again, it shows here: a run of identical,
++ * non-silent 256-byte blocks in one context. If it never fires while the comb is audible, the repeat
++ * happens in the game's voice (it re-reads a block we did not refresh): look at the "[xma] stall" lines.
++ */
++void XmaContext::NoteBlocksWritten(const uint8_t* blocks, uint32_t count, const XMA_CONTEXT_DATA& data) {
++  REX_XMA_PERF_ADD(58, count);
++  for (uint32_t b = 0; b < count; ++b) {
++    const uint8_t* block = blocks + size_t(b) * kOutputBytesPerBlock;
++    uint64_t hash = 1469598103934665603ull;  // FNV-1a over 64-bit words
++    uint64_t any = 0;
++    for (uint32_t i = 0; i < kOutputBytesPerBlock; i += 8) {
++      uint64_t word;
++      std::memcpy(&word, block + i, 8);
++      any |= word;
++      hash = (hash ^ word) * 1099511628211ull;
++    }
++    if (!any) {  // silence repeats legitimately
++      identical_blocks_ = 0;
++      last_block_hash_ = 0;
++      continue;
++    }
++    if (hash != last_block_hash_) {
++      last_block_hash_ = hash;
++      identical_blocks_ = 0;
++      repeat_reported_ = false;
++      continue;
++    }
++    // 16 identical blocks after the first: 2048 samples (46 ms at 44.1 kHz mono), never real audio.
++    if (++identical_blocks_ == 16 && !repeat_reported_) {
++      repeat_reported_ = true;
++      REX_XMA_PERF_ADD(56, 1);
++      static std::atomic<uint32_t> repeat_lines{0};
++      if (repeat_lines.fetch_add(1, std::memory_order_relaxed) < 100) {
++        char state[512];
++        DescribeState(data, state, sizeof(state));
++        REXLOG_INFO("[xma] repeat: context {} wrote the same non-silent block 17 times in a row; {}", id_, state);
++      }
++    }
++  }
++}
++
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 101-100 theirs 529-533
++  // The immediate work and the XMA thread may have seen the same notification.
++  // Only one must consume it; Disable/Release also use this lock.
++  if (!is_allocated() || !is_enabled()) {
++    return false;
++  }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 111-110 theirs 544-553
++  // Avoid modulo by zero and accesses outside the guest buffer.
++  if (!data.output_buffer_block_count ||
++      data.output_buffer_read_offset >= data.output_buffer_block_count ||
++      data.output_buffer_write_offset >= data.output_buffer_block_count) {
++    data.error_status = 4;
++    data.output_buffer_valid = 0;
++    StoreContextMerged(data, initial_data, context_ptr);
++    return true;
++  }
++
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 112-111 theirs 555-555
++  uint32_t output_bytes_written = 0;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 118-118 theirs 562-570
+-    Consume(&output_rb, &data);
++    // Flush all the PCM that fits, even if the packet size was set to zero.
++    // Consume returns zero when it has to wait for free space.
++    while (current_frame_remaining_subframes_) {
++      const uint32_t written = Consume(&output_rb, &data);
++      if (!written) {
++        break;
++      }
++      output_bytes_written += written;
++    }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 120-119 theirs 572-574
++    if (output_bytes_written && output_rb.empty()) {
++      data.output_buffer_valid = 0;
++    }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 121-120 theirs 576-576
++    NoteProduction(output_bytes_written != 0, 1, data);  // Measurement only
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 132-131 theirs 588-588
++    NoteProduction(true, 0, data);  // output full, not silence
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 135-134 theirs 592-592
++  uint8_t silence_reason = 0;  // Measurement only
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 136-135 theirs 594-598
++    const uint32_t previous_offset = data.input_buffer_read_offset;
++    const uint32_t previous_buffer = data.current_buffer;
++    const auto previous_valid = data.input_buffer_0_valid | (data.input_buffer_1_valid << 1);
++    const uint32_t previous_loop_count = data.loop_count;
++    const uint8_t previous_subframes = current_frame_remaining_subframes_;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 137-137 theirs 600-601
+-    Consume(&output_rb, &data);
++    const uint32_t written = Consume(&output_rb, &data);
++    output_bytes_written += written;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 139-139 theirs 603-619
+-    if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
++    // The last packet can leave several decoded subframes. If this returns with
++    // PCM pending, the consumer may wait for a full block without advancing the
++    // read position or re-enabling this context.
++    if ((!data.IsAnyInputBufferValid() && !current_frame_remaining_subframes_) ||
++        data.error_status == 4) {
++      silence_reason = data.error_status == 4 ? 4 : 2;
++      break;
++    }
++    // A frame's continuation may be missing while the producer refills the other
++    // buffer. Keep the state and release the lock until the next Enable, without
++    // spinning here or turning an input wait into an error.
++    if (!written && previous_offset == data.input_buffer_read_offset &&
++        previous_buffer == data.current_buffer &&
++        previous_valid == (data.input_buffer_0_valid | (data.input_buffer_1_valid << 1)) &&
++        previous_loop_count == data.loop_count &&
++        previous_subframes == current_frame_remaining_subframes_) {
++      silence_reason = 3;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 146-146 theirs 626-627
+-  if (output_rb.empty()) {
++  // Equal pointers mean full only if PCM was written this time.
++  if (output_bytes_written && output_rb.empty()) {
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 151-150 theirs 632-632
++  NoteProduction(output_bytes_written != 0, silence_reason, data);  // Measurement only
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 193-192 theirs 675-675
++  ResetDumpXma(id());  // diagnostic audio_dump_xma_s
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 204-208 theirs 687-693
+-  decoded_frame_.fill(0);
+-  carry_frame_.fill(0);
+-  carry_valid_ = false;
+-  pending_output_limit_ = 0;
+-  pending_start_skip_ = 0;
++  in_silence_ = false;  // a new sound does not inherit the previous one's silence
++  stall_reported_ = false;
++  last_block_hash_ = 0;
++  identical_blocks_ = 0;
++  repeat_reported_ = false;
++  one_frame_loop_reported_ = false;
++  loop_off_reported_ = false;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 240-240 theirs 725-726
+-  if (data->loop_count == 0) {
++  uint32_t loop_end = 0;
++  if (!ActiveLoopEnd(*data, &loop_end)) {
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 245-245 theirs 731-730
+-  const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 253-252 theirs 738-749
++
++  // audio_xma_diag: a loop whose start frame is its end frame. Each wrap then decodes the same frame
++  // again and only subframes skip..end of it reach the output: a period of a few 128-sample blocks.
++  if (loop_start == loop_end && !one_frame_loop_reported_ && REXCVAR_GET(audio_xma_diag)) {
++    one_frame_loop_reported_ = true;
++    static std::atomic<uint32_t> loop_lines{0};
++    if (loop_lines.fetch_add(1, std::memory_order_relaxed) < 50) {
++      char state[512];
++      DescribeState(*data, state, sizeof(state));
++      REXLOG_INFO("[xma] one-frame loop: context {}; {}", id_, state);
++    }
++  }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 291-293 theirs 788-791
+-  if (next_packet_index < current_input_packet_count) {
+-    return memory()->TranslatePhysical(data->GetCurrentInputBufferAddress()) +
+-           next_packet_index * kBytesPerPacket;
++  uint8_t buffer_index = data->current_buffer;
++  if (next_packet_index >= current_input_packet_count) {
++    buffer_index ^= 1;
++    next_packet_index -= current_input_packet_count;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 296-297 theirs 794-795
+-  const uint8_t next_buffer_index = data->current_buffer ^ 1;
+-  if (!data->IsInputBufferValid(next_buffer_index)) {
++  if (!data->IsInputBufferValid(buffer_index) ||
++      next_packet_index >= data->GetInputBufferPacketCount(buffer_index)) {
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 301-301 theirs 799-799
+-  const uint32_t next_buffer_address = data->GetInputBufferAddress(next_buffer_index);
++  const uint32_t next_buffer_address = data->GetInputBufferAddress(buffer_index);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 307-307 theirs 805-807
+-  return memory()->TranslatePhysical(next_buffer_address);
++  // The skip between packets may continue inside the second buffer.
++  // Always reading its start mixes the continuation with another audio stream.
++  return memory()->TranslatePhysical(next_buffer_address) + next_packet_index * kBytesPerPacket;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 316-316 theirs 816-819
+-    if (packet_frame_offset <= kMaxFrameSizeinBits) {
++    // The helper already includes the 32-bit header. Compare with the packet size,
++    // not with its payload: a frame can start in the last bits and continue in the
++    // next packet (Decode handles that split header).
++    if (packet_frame_offset < kBitsPerPacket) {
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 322-322 theirs 825-853
+-  return kBitsPerPacketHeader;
++  // 32 is a valid offset: the first frame of the first packet.
++  return UINT32_MAX;
++}
++
++void XmaContext::AdvanceInputPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet_index) {
++  // At most the two available buffers are consumed. Keep pending skips when
++  // crossing them and search after packets with no new frames.
++  for (unsigned buffer = 0; buffer < 2; ++buffer) {
++    if (!data->IsCurrentInputBufferValid()) {
++      return;
++    }
++    const uint32_t count = data->GetCurrentInputBufferPacketCount();
++    if (!data->GetCurrentInputBufferAddress()) {
++      data->error_status = 4;
++      return;
++    }
++    if (next_packet_index < count) {
++      const uint32_t offset = GetNextPacketReadOffset(
++          GetCurrentInputBuffer(data), next_packet_index, count);
++      if (offset != UINT32_MAX) {
++        data->input_buffer_read_offset = offset;
++        return;
++      }
++      next_packet_index = 0;
++    } else {
++      next_packet_index -= count;
++    }
++    SwapInputBuffer(data);
++  }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 362-361 theirs 893-901
++      // A header that starts here may continue in the next packet. Counting it
++      // avoids marking the previous frame as the last one and skipping this one.
++      // Decode will join both fragments to get its full size.
++      if (stream.BitsRemaining()) {
++        if (stream.offset_bits() == frame_offset) {
++          packet_info.current_frame_ = packet_info.frame_count_;
++        }
++        packet_info.frame_count_++;
++      }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 425-425 theirs 965-965
+-void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
++uint32_t XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 427-427 theirs 967-967
+-    return;
++    return 0;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 438-438 theirs 978-978
+-      return;
++      return 0;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 456-455 theirs 996-1002
++  // The no-input path also goes through here. Do not drop samples that do not
++  // fit: keep them until the consumer frees space.
++  if (remaining_subframe_blocks_in_output_buffer_ < subframes_to_write ||
++      output_rb->write_count() < uint32_t(subframes_to_write) * kOutputBytesPerBlock) {
++    return 0;
++  }
++
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 460-461 theirs 1007-1016
+-  output_rb->Write(raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
+-                   subframes_to_write * kOutputBytesPerBlock);
++  const uint32_t written = static_cast<uint32_t>(output_rb->Write(
++      raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
++      subframes_to_write * kOutputBytesPerBlock));
++  // Diagnostic (audio_dump_xma_s): the blocks as they reach the game's buffer.
++  DumpXma(id(), 1, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1,
++            raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset), written);
++  if (REXCVAR_GET(audio_xma_diag)) {
++    NoteBlocksWritten(raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
++                      written / kOutputBytesPerBlock, *data);
++  }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 469-468 theirs 1024-1024
++  return written;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 552-551 theirs 1108-1108
++  // A loop end below 32 bits matches no frame (see ActiveLoopEnd).
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 553-554 theirs 1110-1110
+-  if (data->loop_count > 0) {
+-    const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
++  if (uint32_t loop_end = 0; ActiveLoopEnd(*data, &loop_end)) {
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 556-555 theirs 1112-1113
++  } else {
++    NoteLoopDisabled(id(), *data, &loop_off_reported_);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 575-574 theirs 1133-1135
++    // Work must publish the error and release the lock. Without this state, it
++    // repeated Decode forever with the same offset outside the input.
++    data->error_status = 4;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 591-596 theirs 1152-1152
+-    uint32_t next_input_offset =
+-        GetNextPacketReadOffset(current_input_buffer, packet_index + 1, current_input_packet_count);
+-    if (next_input_offset == kBitsPerPacketHeader) {
+-      SwapInputBuffer(data);
+-    }
+-    data->input_buffer_read_offset = next_input_offset;
++    AdvanceInputPacket(data, packet_index + 1);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 608-607 theirs 1164-1170
++      // A split header still belongs to the current buffer. Do not release it
++      // before the producer publishes its continuation in the other buffer.
++      if (kBitsPerPacket - relative_offset < kBitsPerFrameHeader &&
++          next_packet_index >= current_input_packet_count &&
++          !data->IsInputBufferValid(data->current_buffer ^ 1)) {
++        return;
++      }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 643-642 theirs 1206-1209
++        if (next_packet_index >= current_input_packet_count &&
++            !data->IsInputBufferValid(data->current_buffer ^ 1)) {
++          return;
++        }
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 661-661 theirs 1228-1228
+-  decoded_frame_.fill(0);
++  raw_frame_.fill(0);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 663-666 theirs 1230-1232
+-  if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) == 1) {
+-    // Reopening the codec restarts its output; the carried tail belongs to the
+-    // old stream.
+-    carry_valid_ = false;
++  if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
++    data->error_status = 4;
++    return;
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 672-672 theirs 1238-1241
+-                 decoded_frame_.data());
++                 raw_frame_.data());
++    // Diagnostic (audio_dump_xma_s): the whole frame as it comes out of FFmpeg.
++    DumpXma(id(), 0, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1, raw_frame_.data(),
++              size_t(kBytesPerFrameChannel) << data->is_stereo);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 674-681 theirs 1243-1248
+-    // Realign the decoder's output onto the bitstream's sample numbering: the
+-    // samples of the frame just decoded run from kDecoderStartPadding into this
+-    // block and finish in the head of the next one.
+-    const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
+-    const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
+-
+-    // Loop end: limit output to subframes 0..loop_subframe_end.
+-    const uint8_t decoded_output_limit =
++    // The game discards 384 samples at the start of each sound.
++    // Deliver the decoder's whole block: shifting it by 192 samples and holding
++    // its tail until the next frame also dropped a final block of 512. The
++    // consumer ran out of input and waited forever.
++    current_frame_remaining_subframes_ = 4 << data->is_stereo;
++    loop_frame_output_limit_ =
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 684-686 theirs 1251-1250
+-    // Loop start: skip leading subframes per loop_subframe_skip. skip == 4
+-    // means the whole frame is a warm-up frame (frame-aligned loop start):
+-    // decode seeds the codec state, output is fully discarded.
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 691-709 theirs 1255-1256
+-
+-    if (carry_valid_) {
+-      std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
+-      std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
+-
+-      current_frame_remaining_subframes_ = 4 << data->is_stereo;
+-      loop_frame_output_limit_ = pending_output_limit_;
+-      current_frame_remaining_subframes_ -=
+-          std::min(pending_start_skip_, current_frame_remaining_subframes_);
+-    }
+-
+-    std::memcpy(carry_frame_.data(), decoded_frame_.data() + pad_bytes, carry_bytes);
+-    carry_valid_ = true;
+-    pending_output_limit_ = decoded_output_limit;
+-    pending_start_skip_ = decoded_start_skip;
+-  } else {
+-    // A dropped frame breaks the carry's adjacency; re-prime rather than splice
+-    // two blocks that are not neighbors.
+-    carry_valid_ = false;
++    current_frame_remaining_subframes_ -=
++        std::min(decoded_start_skip, current_frame_remaining_subframes_);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 725-740 theirs 1272-1272
+-  uint32_t next_input_offset =
+-      GetNextPacketReadOffset(current_input_buffer, next_packet_index, current_input_packet_count);
+-
+-  if (next_input_offset == kBitsPerPacketHeader) {
+-    SwapInputBuffer(data);
+-    if (data->IsAnyInputBufferValid()) {
+-      next_input_offset = xma::GetPacketFrameOffset(
+-          memory()->TranslatePhysical(data->GetCurrentInputBufferAddress()));
+-
+-      if (next_input_offset > kMaxFrameSizeinBits) {
+-        SwapInputBuffer(data);
+-        return;
+-      }
+-    }
+-  }
+-  data->input_buffer_read_offset = next_input_offset;
++  AdvanceInputPacket(data, next_packet_index);
+
+### masseffect-nx/sdk/src/audio/xma_context.cpp
+@@ base 800-799 theirs 1332-1358
++#elif defined(__aarch64__)
++  // NEON, bit-identical to the scalar loop below: clamp_float (isgreater/isless selects, so NaN becomes the
++  // lower bound), multiply by 32767, truncate toward zero, big-endian int16, channels interleaved.
++  static_assert(kSamplesPerFrame % 4 == 0);
++  const float32x4_t lo = vdupq_n_f32(-1.0f);
++  const float32x4_t hi = vdupq_n_f32(1.0f);
++  const float32x4_t scale_v = vdupq_n_f32(scale);
++  const auto convert4 = [&](const float* in) {
++    float32x4_t x = vld1q_f32(in);
++    x = vbslq_f32(vcgtq_f32(x, lo), x, lo);  // std::isgreater(x, lo) ? x : lo
++    x = vbslq_f32(vcltq_f32(x, hi), x, hi);  // std::isless(x, hi) ? x : hi
++    return vmovn_s32(vcvtq_s32_f32(vmulq_f32(x, scale_v)));
++  };
++  const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
++  if (is_two_channel) {
++    const auto in_channel_1 = reinterpret_cast<const float*>(samples[1]);
++    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
++      const int16x4x2_t z = vzip_s16(convert4(&in_channel_0[i]), convert4(&in_channel_1[i]));
++      const int16x8_t both = vcombine_s16(z.val[0], z.val[1]);
++      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]), vrev16q_u8(vreinterpretq_u8_s16(both)));
++    }
++  } else {
++    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
++      vst1_u8(reinterpret_cast<uint8_t*>(&out[i]),
++              vrev16_u8(vreinterpret_u8_s16(convert4(&in_channel_0[i]))));
++    }
++  }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 17-16 theirs 17-17
++#include <algorithm>
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 22-21 theirs 23-23
++#include <condition_variable>
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 24-23 theirs 26-28
++#include <mutex>
++#include <thread>
++#include <vector>
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 40-39 theirs 51-51
++#include <rex/cvar.h>
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 41-40 theirs 53-53
++#include <rex/sys_counters.h>
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 64-63 theirs 77-88
++
++REXCVAR_DEFINE_BOOL(thread_wait_blocking, true, "Threading",
++                    "Event-driven waits: WaitMultiple parks on a wake point instead of polling every 1 ms, "
++                    "and alertable waits are woken by the queued APC hint instead of a 1 ms poll slice. "
++                    "false = the original 1 ms polling (A/B; also the fallback if a hang is suspected)");
++REXCVAR_DEFINE_INT32(thread_alertable_slice_ms, 8, "Threading",
++                     "With thread_wait_blocking: longest an alertable wait sleeps before it re-checks the "
++                     "APC queue (safety net; the wake-up normally arrives through the queued callback). "
++                     "Ignored (1 ms) with thread_wait_blocking = false");
++REXCVAR_DEFINE_INT32(thread_multiwait_safety_ms, 20, "Threading",
++                     "With thread_wait_blocking: a parked WaitMultiple re-polls its handles at least this "
++                     "often even if nobody poked it (safety net against a state change that did not notify)");
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 209-209 theirs 246-246
+-// TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
++// AlertableSleep: defined below, after the condition classes (it parks on a wake point).
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 212-228 theirs 249-248
+-SleepResult AlertableSleep(std::chrono::microseconds duration) {
+-  alertable_state_ = true;
+-  auto deadline = std::chrono::steady_clock::now() + duration;
+-  while (true) {
+-    if (DispatchCurrentThreadUserCallback()) {
+-      alertable_state_ = false;
+-      return SleepResult::kAlerted;
+-    }
+-    auto now = std::chrono::steady_clock::now();
+-    if (now >= deadline) {
+-      alertable_state_ = false;
+-      return SleepResult::kSuccess;
+-    }
+-    auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+-    Sleep(std::min(remaining, std::chrono::microseconds(1000)));
+-  }
+-}
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 270-269 theirs 290-305
++// A thread parked in a blocking WaitMultiple (or an alertable wait) sleeps on one of these. Handles that
++// change state poke the wake points registered on them; QueueUserCallback pokes the one of the target thread.
++// Lifetime: owned by the waiter's stack; it is unregistered from every handle (which takes that handle's
++// registration mutex, so it also waits for a poker that is inside Poke) before it is destroyed.
++struct WakePoint {
++  std::mutex m;
++  std::condition_variable cv;
++  std::atomic<uint64_t> seq{0};
++
++  void Poke() {
++    std::lock_guard<std::mutex> lock(m);
++    seq.fetch_add(1, std::memory_order_relaxed);
++    cv.notify_all();
++  }
++};
++
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 290-290 theirs 326-363
+-  WaitResult Wait(std::chrono::milliseconds timeout) {
++  // Wake points of the WaitMultiple calls currently parked on this handle.
++  void RegisterMulti(WakePoint* wp) {
++    std::lock_guard<std::mutex> lock(multi_mutex_);
++    multi_waiters_.push_back(wp);
++    multi_count_.fetch_add(1, std::memory_order_seq_cst);
++  }
++  void UnregisterMulti(WakePoint* wp) {
++    std::lock_guard<std::mutex> lock(multi_mutex_);
++    for (auto it = multi_waiters_.begin(); it != multi_waiters_.end(); ++it) {
++      if (*it == wp) {
++        multi_waiters_.erase(it);
++        break;
++      }
++    }
++    multi_count_.fetch_sub(1, std::memory_order_seq_cst);
++  }
++  // Called by every state change that can satisfy a wait, AFTER the state was written (and its lock
++  // released). One relaxed-cost load when nobody is parked.
++  void NotifyMulti() {
++    if (multi_count_.load(std::memory_order_seq_cst) == 0) {
++      return;
++    }
++    std::lock_guard<std::mutex> lock(multi_mutex_);
++    for (WakePoint* wp : multi_waiters_) {
++      wp->Poke();
++    }
++  }
++  // Wakes a thread blocked in Wait() on this condition without signalling it (alertable wait interrupted by
++  // a queued callback). The waiter's predicate sees its interrupt flag.
++  void InterruptWaiters() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    cond_.notify_all();
++  }
++
++  // `interrupt` (optional): an alertable wait passes the flag "a user callback is queued for me"; the wait
++  // then returns kTimeout early (the caller dispatches the callback and decides what to do next).
++  WaitResult Wait(std::chrono::milliseconds timeout,
++                  const std::atomic<bool>* interrupt = nullptr) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 308-307 theirs 403-405
++      // Counted under mutex_ before the wait releases it: a signaller that changes the state under mutex_ either
++      // runs before this check (the predicate above saw it) or sees cond_waiters_ != 0 and notifies.
++      ++cond_waiters_;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 314-313 theirs 417-417
++      --cond_waiters_;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 316-315 theirs 420-422
++      if (interrupt && !signaled()) {
++        return WaitResult::kTimeout;  // interrupted by a queued user callback
++      }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 323-323 theirs 430-434
+-  static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
++  // `wake` (optional): wake point registered by the caller (and, for alertable calls, with its thread). With
++  // it the call parks instead of sleeping 1 ms between polls: it re-polls when a registered handle is
++  // signalled (poke), when `interrupt` is raised, at the end of the timeout, or after the safety interval.
++  // `handles` is the caller's array (no copy, no allocation): it must stay valid for the whole call.
++  static std::pair<WaitResult, size_t> WaitMultiple(PosixConditionBase* const* handles, size_t count,
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 325-326 theirs 436-439
+-                                                    std::chrono::milliseconds timeout) {
+-    assert_true(!handles.empty());
++                                                    std::chrono::milliseconds timeout,
++                                                    WakePoint* wake = nullptr,
++                                                    const std::atomic<bool>* interrupt = nullptr) {
++    assert_true(count != 0);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 328-329 theirs 441-442
+-    if (handles.size() == 1) {
+-      auto result = handles[0]->Wait(timeout);
++    if (count == 1) {
++      auto result = handles[0]->Wait(timeout, interrupt);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 338-337 theirs 451-480
++    // Registered for the whole call; the guard unregisters on every exit path.
++    struct MultiRegistration {
++      PosixConditionBase* const* handles;
++      size_t count;
++      WakePoint* wake;
++      MultiRegistration(PosixConditionBase* const* h, size_t n, WakePoint* w) : handles(h), count(n), wake(w) {
++        if (wake) {
++          for (size_t i = 0; i < count; ++i) handles[i]->RegisterMulti(wake);
++        }
++      }
++      ~MultiRegistration() {
++        if (wake) {
++          for (size_t i = 0; i < count; ++i) handles[i]->UnregisterMulti(wake);
++        }
++      }
++    } registration(handles, count, wake);
++    const auto safety = std::chrono::milliseconds(std::max(1, REXCVAR_GET(thread_multiwait_safety_ms)));
++
++    // The internal locks taken by one poll: handles[0..locked) are held. release() (and the destructor, on the
++    // return paths) unlocks them; replaces a std::vector<std::unique_lock> (no allocation per call).
++    struct HeldLocks {
++      PosixConditionBase* const* handles;
++      size_t locked = 0;
++      void release() {
++        while (locked) {
++          handles[--locked]->mutex_.unlock();
++        }
++      }
++      ~HeldLocks() { release(); }
++    } locks{handles};
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 339-338 theirs 482-484
++      // Sampled BEFORE the poll: a handle signalled after this point bumps the sequence, so the park
++      // below returns at once instead of missing it.
++      const uint64_t seen = wake ? wake->seq.load(std::memory_order_acquire) : 0;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 343-346 theirs 489-489
+-      std::vector<std::unique_lock<std::mutex>> locks;
+-      locks.reserve(handles.size());
+-
+-      for (size_t i = 0; i < handles.size(); ++i) {
++      for (size_t i = 0; i < count; ++i) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 354-354 theirs 497-497
+-          locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
++          ++locks.locked;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 360-361 theirs 503-505
+-        locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
+-        if (!locks.back().owns_lock()) {
++        if (handles[i]->mutex_.try_lock()) {
++          ++locks.locked;
++        } else {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 376-376 theirs 538-538
+-        for (size_t i = 0; i < handles.size(); ++i) {
++        for (size_t i = 0; i < count; ++i) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 387-387 theirs 549-549
+-        for (size_t i = 0; i < handles.size(); ++i) {
++        for (size_t i = 0; i < count; ++i) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 398-398 theirs 560-560
+-          for (size_t i = 0; i < handles.size(); ++i) {
++          for (size_t i = 0; i < count; ++i) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 407-407 theirs 569-569
+-      locks.clear();
++      locks.release();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 414-413 theirs 576-603
++      if (wake) {
++        // An interrupt raised before we got here is handled by the caller (it dispatches the callback).
++        if (interrupt && interrupt->load(std::memory_order_acquire)) {
++          return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
++        }
++        auto wake_deadline = now + safety;
++        if (end_time < wake_deadline) {
++          wake_deadline = end_time;
++        }
++        REX_SYS_COUNT(rex::syscount::kMultiBlock, 1);
++        std::unique_lock<std::mutex> park(wake->m);
++        const bool woke = wake->cv.wait_until(park, wake_deadline, [&] {
++          return wake->seq.load(std::memory_order_relaxed) != seen ||
++                 (interrupt && interrupt->load(std::memory_order_acquire));
++        });
++        park.unlock();
++        if (woke) {
++          if (interrupt && interrupt->load(std::memory_order_acquire)) {
++            return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
++          }
++          REX_SYS_COUNT(rex::syscount::kMultiWake, 1);
++        } else if (std::chrono::steady_clock::now() < end_time) {
++          REX_SYS_COUNT(rex::syscount::kMultiSafety, 1);
++        }
++        continue;
++      }
++
++      REX_SYS_COUNT(rex::syscount::kMultiPoll, 1);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 417-418 theirs 607-612
+-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
+-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
++        // In microseconds. In milliseconds, the remainder of a short wait was
++        // truncated to 0 and sleep_for(0) does not sleep: the alertable wait asks
++        // for 1 ms slices, so WaitAny spun for its whole timeout. On Switch the
++        // audio thread (0x2B) ate a whole core this way.
++        auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(end_time - now);
++        auto sleep_time = std::min(remaining, std::chrono::microseconds(1000));
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 433-432 theirs 631-637
++  // Threads inside Wait() between their failed predicate check and their return; guarded by mutex_.
++  uint32_t cond_waiters_ = 0;
++
++ private:
++  std::mutex multi_mutex_;
++  std::vector<WakePoint*> multi_waiters_;
++  std::atomic<uint32_t> multi_count_{0};
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 489-489 theirs 703-708
+-    cond_.notify_all();
++    const bool notify = has_cond_waiters();
++    lock.unlock();
++    if (notify) {
++      cond_.notify_all();
++    }
++    NotifyMulti();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 497-497 theirs 716-719
+-    cond_.notify_all();
++    // Runs with mutex_ held (Wait and WaitMultiple).
++    if (has_cond_waiters()) {
++      cond_.notify_all();
++    }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 517-520 theirs 739-748
+-      auto lock = std::unique_lock<std::mutex>(mutex_);
+-      --count_;
+-      // Free to be acquired by another thread
+-      if (count_ == 0) {
++      bool released = false;
++      bool notify = false;
++      {
++        auto lock = std::unique_lock<std::mutex>(mutex_);
++        --count_;
++        // Free to be acquired by another thread
++        released = count_ == 0;
++        notify = released && has_cond_waiters();
++      }
++      if (notify) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 522-521 theirs 750-752
++      }
++      if (released) {
++        NotifyMulti();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 551-553 theirs 782-791
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    signal_ = true;
+-    cond_.notify_all();
++    bool notify;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      signal_ = true;
++      notify = has_cond_waiters();
++    }
++    if (notify) {
++      cond_.notify_all();
++    }
++    NotifyMulti();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 888-887 theirs 1145-1165
++  }
++
++  // What the owning thread is parked on inside an alertable wait (exactly one of the two is set), or none.
++  // Set/cleared by ScopedAlertWake; QueueUserCallback pokes it. Holding wake_mutex_ while poking keeps the
++  // target alive (the waiter clears it, under the same mutex, before its wait object goes out of scope).
++  void SetWakeTarget(PosixConditionBase* cond, WakePoint* point) {
++    std::lock_guard<std::mutex> lock(wake_mutex_);
++    wake_cond_ = cond;
++    wake_point_ = point;
++  }
++  void WakeAlertableWaiter() {
++    std::lock_guard<std::mutex> lock(wake_mutex_);
++    if (wake_cond_) {
++      wake_cond_->InterruptWaiters();
++    }
++    if (wake_point_) {
++      wake_point_->Poke();
++    }
++  }
++  const std::atomic<bool>* pending_user_callbacks_flag() const {
++    return &has_pending_user_callbacks_;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 983-982 theirs 1283-1283
++    NotifyMulti();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1046-1045 theirs 1347-1349
++  std::mutex wake_mutex_;
++  PosixConditionBase* wake_cond_ = nullptr;
++  WakePoint* wake_point_ = nullptr;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1073-1073 theirs 1377-1414
+-constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
++// Slice an alertable wait sleeps before re-checking the user-callback queue. With event-driven waits the queued
++// callback wakes the waiter itself, so the slice is only a safety net; legacy mode polls every 1 ms.
++std::chrono::milliseconds AlertablePollSlice() {
++  if (!REXCVAR_GET(thread_wait_blocking)) {
++    return std::chrono::milliseconds(1);
++  }
++  return std::chrono::milliseconds(std::clamp(REXCVAR_GET(thread_alertable_slice_ms), 1, 1000));
++}
++
++// Registers what the current thread parks on for the duration of an alertable wait, so QueueUserCallback
++// (from another thread) can wake it. Inert when event-driven waits are off.
++class ScopedAlertWake {
++ public:
++  ScopedAlertWake(PosixConditionBase* cond, WakePoint* point) {
++    if (!REXCVAR_GET(thread_wait_blocking)) {
++      return;
++    }
++    if (!current_thread_condition_) {
++      Thread::GetCurrentThread();
++    }
++    thread_ = current_thread_condition_;
++    if (thread_) {
++      thread_->SetWakeTarget(cond, point);
++    }
++  }
++  ~ScopedAlertWake() {
++    if (thread_) {
++      thread_->SetWakeTarget(nullptr, nullptr);
++    }
++  }
++  // The "callback queued" flag the parked wait watches, or null when not event-driven.
++  const std::atomic<bool>* flag() const {
++    return thread_ ? thread_->pending_user_callbacks_flag() : nullptr;
++  }
++
++ private:
++  PosixCondition<Thread>* thread_ = nullptr;
++};
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1107-1107 theirs 1448-1448
+-    return kAlertablePollSlice;
++    return AlertablePollSlice();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1114-1114 theirs 1457-1457
+-  return std::min(remaining, kAlertablePollSlice);
++  return std::min(remaining, AlertablePollSlice());
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1124-1124 theirs 1467-1467
+-  PosixConditionHandle() = default;
++  PosixConditionHandle() { BindWaitObject(); }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1135-1134 theirs 1478-1481
++  // WaitHandle::platform_wait_object(): the waits below reach handle_ with a static cast (ConditionOf).
++  void BindWaitObject() {
++    this->platform_wait_object_ = static_cast<void*>(static_cast<PosixConditionBase*>(&handle_));
++  }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1142-1142 theirs 1489-1491
+-    : handle_(initial_count, maximum_count) {}
++    : handle_(initial_count, maximum_count) {
++  BindWaitObject();
++}
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1145-1145 theirs 1494-1496
+-PosixConditionHandle<Mutant>::PosixConditionHandle(bool initial_owner) : handle_(initial_owner) {}
++PosixConditionHandle<Mutant>::PosixConditionHandle(bool initial_owner) : handle_(initial_owner) {
++  BindWaitObject();
++}
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1148-1148 theirs 1499-1501
+-PosixConditionHandle<Timer>::PosixConditionHandle(bool manual_reset) : handle_(manual_reset) {}
++PosixConditionHandle<Timer>::PosixConditionHandle(bool manual_reset) : handle_(manual_reset) {
++  BindWaitObject();
++}
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1152-1152 theirs 1505-1507
+-    : handle_(manual_reset, initial_state) {}
++    : handle_(manual_reset, initial_state) {
++  BindWaitObject();
++}
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1155-1155 theirs 1510-1512
+-PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread) : handle_(thread) {}
++PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread) : handle_(thread) {
++  BindWaitObject();
++}
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1157-1157 theirs 1514-1526
+-WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
++namespace {
++
++// The condition behind a wait handle. Every POSIX wait handle is a PosixConditionHandle, which records its condition
++// in WaitHandle::platform_wait_object() at construction: a static cast instead of the dynamic_cast per wait (a
++// cross-cast that compared type names, ~12 % of a spinning guest wait loop on the console). The dynamic_cast stays
++// as the fallback for a handle that did not record one; null in, null out (the callers then fail the wait).
++inline PosixConditionBase* ConditionOf(WaitHandle* wait_handle) {
++  if (wait_handle == nullptr) {
++    return nullptr;
++  }
++  if (void* object = wait_handle->platform_wait_object()) {
++    return static_cast<PosixConditionBase*>(object);
++  }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1159-1161 theirs 1528-1533
+-  if (posix_wait_handle == nullptr) {
+-    return WaitResult::kFailed;
+-  }
++  return posix_wait_handle ? &posix_wait_handle->condition() : nullptr;
++}
++
++// One handle: the body of Wait() and of a one-handle WaitMultiple (which reached the same Wait() calls through
++// PosixConditionBase::WaitMultiple's single-handle branch).
++WaitResult WaitOne(PosixConditionBase& condition, bool is_alertable, std::chrono::milliseconds timeout) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1163-1163 theirs 1535-1535
+-    return posix_wait_handle->condition().Wait(timeout);
++    return condition.Wait(timeout);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1168-1167 theirs 1540-1542
++  // Event-driven: a queued callback interrupts the parked Wait() (flag + InterruptWaiters).
++  ScopedAlertWake wake(&condition, nullptr);
++  const std::atomic<bool>* interrupt = wake.flag();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1173-1172 theirs 1548-1552
++    auto result = condition.Wait(ComputeAlertableWaitTimeout(deadline), interrupt);
++    if (result != WaitResult::kTimeout) {
++      return result;
++    }
++    // Even with a zero timeout the signaled object has to be checked once.
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1176-1179 theirs 1556-1558
+-    auto result = posix_wait_handle->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+-    if (result != WaitResult::kTimeout) {
+-      return result;
+-    }
++    REX_SYS_COUNT(interrupt && interrupt->load(std::memory_order_relaxed) ? rex::syscount::kAlertWake
++                                                                          : rex::syscount::kAlertSlice,
++                  1);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1181-1180 theirs 1560-1569
++}
++
++}  // namespace
++
++WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
++  PosixConditionBase* condition = ConditionOf(wait_handle);
++  if (condition == nullptr) {
++    return WaitResult::kFailed;
++  }
++  return WaitOne(*condition, is_alertable, timeout);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1186-1188 theirs 1575-1577
+-  auto posix_wait_handle_to_signal = dynamic_cast<PosixWaitHandle*>(wait_handle_to_signal);
+-  auto posix_wait_handle_to_wait_on = dynamic_cast<PosixWaitHandle*>(wait_handle_to_wait_on);
+-  if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
++  PosixConditionBase* condition_to_signal = ConditionOf(wait_handle_to_signal);
++  PosixConditionBase* condition_to_wait_on = ConditionOf(wait_handle_to_wait_on);
++  if (condition_to_signal == nullptr || condition_to_wait_on == nullptr) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1191-1191 theirs 1580-1580
+-  if (!posix_wait_handle_to_signal->condition().Signal()) {
++  if (!condition_to_signal->Signal()) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1196-1196 theirs 1585-1585
+-    return posix_wait_handle_to_wait_on->condition().Wait(timeout);
++    return condition_to_wait_on->Wait(timeout);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1201-1200 theirs 1590-1591
++  ScopedAlertWake wake(condition_to_wait_on, nullptr);
++  const std::atomic<bool>* interrupt = wake.flag();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1205-1204 theirs 1596-1599
++    result = condition_to_wait_on->Wait(ComputeAlertableWaitTimeout(deadline), interrupt);
++    if (result != WaitResult::kTimeout) {
++      return result;
++    }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1207-1210 theirs 1602-1601
+-    }
+-    result = posix_wait_handle_to_wait_on->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+-    if (result != WaitResult::kTimeout) {
+-      return result;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1218-1219 theirs 1609-1618
+-  std::vector<PosixConditionBase*> conditions;
+-  conditions.reserve(wait_handle_count);
++  // The handles' conditions: on the stack up to the kernel's limit of 64 objects per wait (MAXIMUM_WAIT_OBJECTS),
++  // on the heap above it. Was a std::vector built per call and copied again per alertable slice.
++  constexpr size_t kInlineHandles = 64;
++  PosixConditionBase* inline_conditions[kInlineHandles];
++  std::unique_ptr<PosixConditionBase*[]> heap_conditions;
++  PosixConditionBase** conditions = inline_conditions;
++  if (wait_handle_count > kInlineHandles) {
++    heap_conditions.reset(new PosixConditionBase*[wait_handle_count]);
++    conditions = heap_conditions.get();
++  }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1221-1222 theirs 1620-1621
+-    auto handle = dynamic_cast<PosixWaitHandle*>(wait_handles[i]);
+-    if (handle == nullptr) {
++    conditions[i] = ConditionOf(wait_handles[i]);
++    if (conditions[i] == nullptr) {
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1225-1225 theirs 1624-1623
+-    conditions.push_back(&handle->condition());
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1227-1226 theirs 1625-1632
++  // One handle: exactly the calls the general path below makes for it (no wake point, Wait() on the handle).
++  if (wait_handle_count == 1) {
++    return std::make_pair(WaitOne(*conditions[0], is_alertable, timeout), size_t(0));
++  }
++  // Parked (event-driven) waits need a wake point; legacy mode keeps the 1 ms polling.
++  const bool blocking = REXCVAR_GET(thread_wait_blocking);
++  WakePoint wake_point;
++  WakePoint* wake = blocking && wait_handle_count > 1 ? &wake_point : nullptr;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1228-1228 theirs 1634-1634
+-    return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
++    return PosixConditionBase::WaitMultiple(conditions, wait_handle_count, wait_all, timeout, wake, nullptr);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1233-1232 theirs 1639-1641
++  // Several handles park on the wake point (a single one was handled above, parked in Wait() itself).
++  ScopedAlertWake alert_wake(nullptr, wake);
++  const std::atomic<bool>* interrupt = alert_wake.flag();
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1237-1236 theirs 1646-1650
++    auto result = PosixConditionBase::WaitMultiple(conditions, wait_handle_count, wait_all,
++                                                   ComputeAlertableWaitTimeout(deadline), wake, interrupt);
++    if (result.first != WaitResult::kTimeout) {
++      return result;
++    }
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1240-1243 theirs 1654-1673
+-    auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
+-                                                   wait_all, ComputeAlertableWaitTimeout(deadline));
+-    if (result.first != WaitResult::kTimeout) {
+-      return result;
++    REX_SYS_COUNT(interrupt && interrupt->load(std::memory_order_relaxed) ? rex::syscount::kAlertWake
++                                                                          : rex::syscount::kAlertSlice,
++                  1);
++  }
++}
++
++// Sleeps (alertably) for `duration`; returns kAlerted when a queued user callback ran. Event-driven: parks on
++// a wake point that QueueUserCallback pokes, instead of 1 ms nanosleep slices.
++SleepResult AlertableSleep(std::chrono::microseconds duration) {
++  alertable_state_ = true;
++  auto deadline = std::chrono::steady_clock::now() + duration;
++  const bool blocking = REXCVAR_GET(thread_wait_blocking);
++  WakePoint wake_point;
++  ScopedAlertWake alert_wake(nullptr, blocking ? &wake_point : nullptr);
++  const std::atomic<bool>* interrupt = alert_wake.flag();
++  const auto slice = std::chrono::duration_cast<std::chrono::microseconds>(AlertablePollSlice());
++  while (true) {
++    if (DispatchCurrentThreadUserCallback()) {
++      alertable_state_ = false;
++      return SleepResult::kAlerted;
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1245-1244 theirs 1675-1692
++    auto now = std::chrono::steady_clock::now();
++    if (now >= deadline) {
++      alertable_state_ = false;
++      return SleepResult::kSuccess;
++    }
++    auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
++    const auto nap = std::min(remaining, slice);
++    if (blocking && interrupt) {
++      std::unique_lock<std::mutex> park(wake_point.m);
++      wake_point.cv.wait_until(park, now + nap, [&] {
++        return interrupt->load(std::memory_order_acquire);
++      });
++    } else {
++      Sleep(nap);
++    }
++    REX_SYS_COUNT(interrupt && interrupt->load(std::memory_order_relaxed) ? rex::syscount::kAlertWake
++                                                                          : rex::syscount::kAlertSlice,
++                  1);
+
+### masseffect-nx/sdk/src/core/threading_posix.cpp
+@@ base 1453-1452 theirs 1901-1901
++  thread->handle_.NotifyMulti();
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 13-12 theirs 13-14
++#include <climits>
++#include <atomic>
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 30-29 theirs 32-32
++#include <rex/system/thread_state.h>
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 44-43 theirs 47-54
++REXCVAR_DEFINE_BOOL(heap_free_bitmap, false, "Memory",
++                    "BaseHeap::AllocRange searches a free-page bitmap (64 pages per load) instead of reading one "
++                    "page-table entry per page; the chosen address is the same as the page-table scan. Removes the "
++                    "per-call scan over the used top of the physical heap (XPhysicalAlloc / MmAllocatePhysicalMemoryEx)");
++REXCVAR_DEFINE_BOOL(heap_free_bitmap_verify, false, "Memory",
++                    "With heap_free_bitmap: also run the page-table scan on every AllocRange, use its result and log "
++                    "any difference (diagnostic, costs the full scan)");
++
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 49-48 theirs 60-146
++
++namespace {
++
++// The original first-fit scan of BaseHeap::AllocRange over the page table (one entry per page), kept verbatim for
++// heap_free_bitmap = false and for heap_free_bitmap_verify. Returns the base page number or UINT_MAX.
++uint32_t LinearFindFreeRange(const std::vector<PageEntry>& page_table, uint32_t low_page_number,
++                             uint32_t max_base_page_number, uint32_t page_count, uint32_t page_scan_stride,
++                             bool top_down) {
++  uint32_t start_page_number = UINT_MAX;
++  uint32_t end_page_number = UINT_MAX;
++  if (top_down) {
++    max_base_page_number -= max_base_page_number % page_scan_stride;
++    for (int64_t base_page_number = max_base_page_number; base_page_number >= low_page_number;
++         base_page_number -= page_scan_stride) {
++      if (page_table[base_page_number].state != 0) {
++        // Base page not free, skip to next usable page.
++        continue;
++      }
++      // Check requested range to ensure free.
++      start_page_number = uint32_t(base_page_number);
++      end_page_number = uint32_t(base_page_number) + page_count - 1;
++      assert_true(end_page_number < page_table.size());
++      bool any_taken = false;
++      for (uint32_t page_number = uint32_t(base_page_number);
++           !any_taken && page_number <= end_page_number; ++page_number) {
++        bool is_free = page_table[page_number].state == 0;
++        if (!is_free) {
++          // At least one page in the range is used, skip to next.
++          // We know we'll be starting at least before this page.
++          any_taken = true;
++          if (page_count > page_number) {
++            // Not enough space left to fit entire page range. Breaks outer
++            // loop.
++            base_page_number = -1;
++          } else {
++            base_page_number = page_number - page_count;
++            base_page_number -= base_page_number % page_scan_stride;
++            base_page_number += page_scan_stride;  // cancel out loop logic
++          }
++          break;
++        }
++      }
++      if (!any_taken) {
++        // Found our place.
++        break;
++      }
++      // Retry.
++      start_page_number = end_page_number = UINT_MAX;
++    }
++  } else {
++    for (uint32_t base_page_number = low_page_number; base_page_number <= max_base_page_number;
++         base_page_number += page_scan_stride) {
++      if (page_table[base_page_number].state != 0) {
++        // Base page not free, skip to next usable page.
++        continue;
++      }
++      // Check requested range to ensure free.
++      start_page_number = base_page_number;
++      end_page_number = base_page_number + page_count - 1;
++      bool any_taken = false;
++      for (uint32_t page_number = base_page_number; !any_taken && page_number <= end_page_number;
++           ++page_number) {
++        bool is_free = page_table[page_number].state == 0;
++        if (!is_free) {
++          // At least one page in the range is used, skip to next.
++          // We know we'll be starting at least after this page.
++          any_taken = true;
++          base_page_number = rex::round_up(page_number + 1, page_scan_stride);
++          base_page_number -= page_scan_stride;  // cancel out loop logic
++          break;
++        }
++      }
++      if (!any_taken) {
++        // Found our place.
++        break;
++      }
++      // Retry.
++      start_page_number = end_page_number = UINT_MAX;
++    }
++  }
++  if (end_page_number == UINT_MAX) {
++    return UINT_MAX;
++  }
++  return start_page_number;
++}
++
++}  // namespace
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 955-955 theirs 1220-1221
+-      const rex::memory::PageAccess page_access = ToPageAccess(page_entry.current_protect);
++      const rex::memory::PageAccess page_access =
++          ToHostPageAccess(page_entry.current_protect, heap_type_);
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1045-1044 theirs 1311-1424
++  free_bits_.assign((page_table_.size() + 63) / 64, 0);
++  if (!page_table_.empty()) {
++    UpdateFreeBits(0, uint32_t(page_table_.size()) - 1);
++  }
++}
++
++void BaseHeap::UpdateFreeBits(uint32_t first_page, uint32_t last_page) {
++  const uint32_t page_count = uint32_t(page_table_.size());
++  if (!page_count || first_page >= page_count) {
++    return;
++  }
++  last_page = std::min(last_page, page_count - 1);
++  for (uint32_t page = first_page; page <= last_page; ++page) {
++    const uint64_t bit = uint64_t(1) << (page & 63);
++    if (page_table_[page].state == 0) {
++      free_bits_[page >> 6] |= bit;
++    } else {
++      free_bits_[page >> 6] &= ~bit;
++    }
++  }
++}
++
++int64_t BaseHeap::FindHighestFreePage(uint32_t page, uint32_t low) const {
++  int64_t p = page;
++  while (p >= int64_t(low)) {
++    const uint32_t word = uint32_t(p >> 6);
++    const uint32_t bit = uint32_t(p & 63);
++    const uint64_t mask = bit == 63 ? ~uint64_t(0) : ((uint64_t(1) << (bit + 1)) - 1);
++    const uint64_t bits = free_bits_[word] & mask;
++    if (bits) {
++      const int64_t q = (int64_t(word) << 6) + 63 - __builtin_clzll(bits);
++      return q >= int64_t(low) ? q : -1;
++    }
++    p = (int64_t(word) << 6) - 1;
++  }
++  return -1;
++}
++
++uint32_t BaseHeap::FindLowestFreePage(uint32_t page, uint32_t high) const {
++  uint64_t p = page;
++  while (p <= high) {
++    const uint32_t word = uint32_t(p >> 6);
++    const uint64_t bits = free_bits_[word] & (~uint64_t(0) << (p & 63));
++    if (bits) {
++      const uint64_t q = (uint64_t(word) << 6) + __builtin_ctzll(bits);
++      return q <= high ? uint32_t(q) : UINT_MAX;
++    }
++    p = (uint64_t(word) + 1) << 6;
++  }
++  return UINT_MAX;
++}
++
++uint32_t BaseHeap::FindLowestUsedPage(uint32_t first_page, uint32_t last_page) const {
++  uint64_t p = first_page;
++  while (p <= last_page) {
++    const uint32_t word = uint32_t(p >> 6);
++    const uint64_t bits = ~free_bits_[word] & (~uint64_t(0) << (p & 63));
++    if (bits) {
++      const uint64_t q = (uint64_t(word) << 6) + __builtin_ctzll(bits);
++      return q <= last_page ? uint32_t(q) : UINT_MAX;
++    }
++    p = (uint64_t(word) + 1) << 6;
++  }
++  return UINT_MAX;
++}
++
++uint32_t BaseHeap::FindFreeRangeBitmap(uint32_t low_page_number, uint32_t max_base_page_number,
++                                       uint32_t page_count, uint32_t page_scan_stride,
++                                       bool top_down) const {
++  // Same candidate sequence as LinearFindFreeRange; only the skips over used pages are done on whole bitmap words.
++  if (top_down) {
++    // Candidates are multiples of the stride, from the top down.
++    int64_t base = int64_t(max_base_page_number) - int64_t(max_base_page_number % page_scan_stride);
++    while (base >= int64_t(low_page_number)) {
++      if (!IsPageFreeBit(uint32_t(base))) {
++        // The linear scan steps down one stride at a time while the base page is used: the next candidate it
++        // accepts as a base is the highest stride multiple at or below the highest free page.
++        const int64_t q = FindHighestFreePage(uint32_t(base), low_page_number);
++        if (q < 0) {
++          return UINT_MAX;
++        }
++        base = q - q % page_scan_stride;
++        continue;
++      }
++      const uint32_t used = FindLowestUsedPage(uint32_t(base), uint32_t(base) + page_count - 1);
++      if (used == UINT_MAX) {
++        return uint32_t(base);
++      }
++      if (page_count > used) {
++        return UINT_MAX;
++      }
++      base = int64_t(used - page_count);
++      base -= base % page_scan_stride;
++    }
++    return UINT_MAX;
++  }
++  // Bottom-up: candidates are low_page_number + k * stride until the first collision, then stride multiples.
++  uint64_t base = low_page_number;
++  while (base <= max_base_page_number) {
++    if (!IsPageFreeBit(uint32_t(base))) {
++      const uint32_t q = FindLowestFreePage(uint32_t(base), max_base_page_number);
++      if (q == UINT_MAX) {
++        return UINT_MAX;
++      }
++      base += (uint64_t(q) - base + page_scan_stride - 1) / page_scan_stride * page_scan_stride;
++      continue;
++    }
++    const uint32_t used = FindLowestUsedPage(uint32_t(base), uint32_t(base) + page_count - 1);
++    if (used == UINT_MAX) {
++      return uint32_t(base);
++    }
++    base = rex::round_up(used + 1, page_scan_stride);
++  }
++  return UINT_MAX;
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1234-1233 theirs 1614-1617
++  if (!page_table_.empty()) {
++    UpdateFreeBits(0, uint32_t(page_table_.size()) - 1);
++  }
++
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1246-1245 theirs 1630-1632
++  if (!page_table_.empty()) {
++    UpdateFreeBits(0, uint32_t(page_table_.size()) - 1);
++  }
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1352-1352 theirs 1739-1740
+-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
++                                page_count << page_size_shift_, alloc_type,
++                                ToHostPageAccess(protect, heap_type_));
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1375-1374 theirs 1763-1763
++  UpdateFreeBits(start_page_number, end_page_number);
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1424-1426 theirs 1813-1813
+-  // TODO(benvanik): optimized searching (free list buckets, bitmap, etc).
+-  uint32_t start_page_number = UINT_MAX;
+-  uint32_t end_page_number = UINT_MAX;
++  // heap_free_bitmap: the same first-fit search on the free-page bitmap.
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1429-1435 theirs 1816-1832
+-  if (top_down) {
+-    max_base_page_number -= max_base_page_number % page_scan_stride;
+-    for (int64_t base_page_number = max_base_page_number; base_page_number >= low_page_number;
+-         base_page_number -= page_scan_stride) {
+-      if (page_table_[base_page_number].state != 0) {
+-        // Base page not free, skip to next usable page.
+-        continue;
++  uint32_t start_page_number;
++  if (REXCVAR_GET(heap_free_bitmap)) {
++    start_page_number = FindFreeRangeBitmap(low_page_number, max_base_page_number, page_count,
++                                            page_scan_stride, top_down);
++    if (REXCVAR_GET(heap_free_bitmap_verify)) {
++      const uint32_t linear = LinearFindFreeRange(page_table_, low_page_number, max_base_page_number,
++                                                  page_count, page_scan_stride, top_down);
++      if (linear != start_page_number) {
++        static std::atomic<uint32_t> reported{0};
++        if (reported.fetch_add(1, std::memory_order_relaxed) < 32) {
++          REXSYS_ERROR(
++              "BaseHeap::AllocRange heap_free_bitmap mismatch: heap {:08X} pages {}..{} count {} stride {} "
++              "top_down {}: bitmap {:#x} page table {:#x} (using the page table)",
++              heap_base_, low_page_number, max_base_page_number, page_count, page_scan_stride, top_down,
++              start_page_number, linear);
++        }
++        start_page_number = linear;
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1437-1466 theirs 1834-1833
+-      // Check requested range to ensure free.
+-      start_page_number = uint32_t(base_page_number);
+-      end_page_number = uint32_t(base_page_number) + page_count - 1;
+-      assert_true(end_page_number < page_table_.size());
+-      bool any_taken = false;
+-      for (uint32_t page_number = uint32_t(base_page_number);
+-           !any_taken && page_number <= end_page_number; ++page_number) {
+-        bool is_free = page_table_[page_number].state == 0;
+-        if (!is_free) {
+-          // At least one page in the range is used, skip to next.
+-          // We know we'll be starting at least before this page.
+-          any_taken = true;
+-          if (page_count > page_number) {
+-            // Not enough space left to fit entire page range. Breaks outer
+-            // loop.
+-            base_page_number = -1;
+-          } else {
+-            base_page_number = page_number - page_count;
+-            base_page_number -= base_page_number % page_scan_stride;
+-            base_page_number += page_scan_stride;  // cancel out loop logic
+-          }
+-          break;
+-        }
+-      }
+-      if (!any_taken) {
+-        // Found our place.
+-        break;
+-      }
+-      // Retry.
+-      start_page_number = end_page_number = UINT_MAX;
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1469-1497 theirs 1836-1837
+-    for (uint32_t base_page_number = low_page_number; base_page_number <= max_base_page_number;
+-         base_page_number += page_scan_stride) {
+-      if (page_table_[base_page_number].state != 0) {
+-        // Base page not free, skip to next usable page.
+-        continue;
+-      }
+-      // Check requested range to ensure free.
+-      start_page_number = base_page_number;
+-      end_page_number = base_page_number + page_count - 1;
+-      bool any_taken = false;
+-      for (uint32_t page_number = base_page_number; !any_taken && page_number <= end_page_number;
+-           ++page_number) {
+-        bool is_free = page_table_[page_number].state == 0;
+-        if (!is_free) {
+-          // At least one page in the range is used, skip to next.
+-          // We know we'll be starting at least after this page.
+-          any_taken = true;
+-          base_page_number = rex::round_up(page_number + 1, page_scan_stride);
+-          base_page_number -= page_scan_stride;  // cancel out loop logic
+-          break;
+-        }
+-      }
+-      if (!any_taken) {
+-        // Found our place.
+-        break;
+-      }
+-      // Retry.
+-      start_page_number = end_page_number = UINT_MAX;
+-    }
++    start_page_number = LinearFindFreeRange(page_table_, low_page_number, max_base_page_number,
++                                            page_count, page_scan_stride, top_down);
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1499-1498 theirs 1839-1840
++  uint32_t end_page_number =
++      start_page_number == UINT_MAX ? UINT_MAX : start_page_number + page_count - 1;
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1515-1515 theirs 1857-1858
+-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
++                                page_count << page_size_shift_, alloc_type,
++                                ToHostPageAccess(protect, heap_type_));
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1535-1534 theirs 1878-1878
++  UpdateFreeBits(start_page_number, end_page_number);
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1578-1577 theirs 1922-1922
++  UpdateFreeBits(start_page_number, end_page_number);
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1640-1639 theirs 1985-1985
++  UpdateFreeBits(base_page_number, end_page_number);
+
+### masseffect-nx/sdk/src/system/xmemory.cpp
+@@ base 1707-1707 theirs 2053-2053
+-                              page_count << page_size_shift_, ToPageAccess(protect),
++                              page_count << page_size_shift_, ToHostPageAccess(protect, heap_type_),
+
+### masseffect-nx/sdk/src/ui/presenter.cpp
+@@ base 21-20 theirs 21-21
++#include <rex/thread.h>
+
+### masseffect-nx/sdk/src/ui/presenter.cpp
+@@ base 289-288 theirs 410-414
++
++  // Safety net. By the time this runs, the derived part (the one implementing PaintAndPresentImpl) is
++  // already destroyed, so the thread must have been stopped before: the derived presenter's destructor
++  // stops it in its first line. If it were still alive, this at least does not leave it running loose.
++  ShutdownPaintThread();
+
+### masseffect-nx/sdk/src/ui/presenter.cpp
+@@ base 618-618 theirs 744-759
+-  {
++  /*
++   * With its own presenter thread, this only signals and moves on.
++   *
++   * This is the exact point where the thread that feeds the GPU stayed blocked for 6.82 ms presenting
++   * (measured as "RefreshGuestOutput: after") and, meanwhile, consumed no packets, so the GPU ran
++   * dry for 6.29 ms. With the own thread it marks the frame and leaves.
++   *
++   * The atomic copy of the mode is read so as not to take paint_mode_mutex_, which is exactly the lock
++   * the paint thread holds the whole time it paints (see presenter.h). Taking it here would block for
++   * the same milliseconds again and achieve nothing.
++   */
++  if (paint_thread_active_.load(std::memory_order_acquire) &&
++      paint_mode_fast_.load(std::memory_order_acquire) ==
++          PaintMode::kGuestOutputThreadImmediately) {
++    RequestPaintFromPaintThread();
++  } else {
+
+### masseffect-nx/sdk/src/ui/presenter.cpp
+@@ base 1299-1298 theirs 1440-1451
++  // Say it in the log. Whether every rendered frame reaches the screen depends on this.
++  REXLOG_INFO("Presenter: paint mode -> {} (implicit vsync {}, UI drawers {})",
++              new_mode == PaintMode::kGuestOutputThreadImmediately
++                  ? "from the game thread, presenting immediately"
++                  : (new_mode == PaintMode::kUIThreadOnRequest ? "on the UI thread, on request"
++                                                               : "none"),
++              surface_paint_connection_has_implicit_vsync_ ? "yes" : "no", ui_drawers_.size());
++  // The own thread is started before the mode is announced, so the game thread never sees
++  // kGuestOutputThreadImmediately with the thread half set up.
++  if (new_mode == PaintMode::kGuestOutputThreadImmediately) {
++    StartPaintThreadFromUIThread();
++  }
+
+### masseffect-nx/sdk/src/ui/presenter.cpp
+@@ base 1302-1301 theirs 1455-1456
++    // The copy the game thread reads without the lock (see presenter.h).
++    paint_mode_fast_.store(new_mode, std::memory_order_release);
+
+### masseffect-nx/sdk/src/ui/presenter.cpp
+@@ base 1316-1316 theirs 1471-1472
+-  if (surface_paint_connection_has_implicit_vsync_) {
++  if (surface_paint_connection_has_implicit_vsync_ &&
++      !REXCVAR_GET(host_present_ignore_implicit_vsync)) {
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 20-19 theirs 20-20
++#include <rex/platform.h>
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 25-24 theirs 26-28
++#include <atomic>
++#include <chrono>
++
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 26-25 theirs 30-30
++#include "libavutil/cpu.h"
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 92-91 theirs 120-125
++  // Diagnostic (audio_ffmpeg_simd): before opening any codec, make FFmpeg's function tables (FFT,
++  // MDCT, float_dsp) be chosen without SIMD.
++  if (!REXCVAR_GET(audio_ffmpeg_simd)) {
++    av_force_cpu_flags(0);
++    REXAPU_INFO("XMA: FFmpeg without SIMD (audio_ffmpeg_simd = false)");
++  }
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 136-135 theirs 170-176
++#if REX_PLATFORM_WIN32
++  // Diagnostic audio_diag_critical_priority: as on the Switch, above the game threads
++  // (THREAD_PRIORITY_TIME_CRITICAL = 15).
++  if (REXCVAR_GET(audio_diag_critical_priority) && worker_thread_->thread()) {
++    worker_thread_->thread()->set_priority(15);
++  }
++#endif
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 139-138 theirs 180-294
++
++/*
++ * Measuring the XMA cost on the calling thread.
++ *
++ * The kick (XMAEnableContext) decodes right here, on the thread that requests it (the game's
++ * audio server thread), and the lock (XMADisableContext) waits for the context lock if the worker
++ * holds it. On the PC, the guest routine that does both once per voice takes 15 % of that thread's CPU,
++ * with peaks of 22 ms in 500 ms windows.
++ *
++ * This changes nothing: every 10 s it logs how many kicks and locks there were, how many contexts and
++ * how much time went into them, so decisions can be based on console numbers.
++ */
++namespace {
++
++struct MeasurementXma {
++  std::atomic<uint64_t> kicks{0};
++  std::atomic<uint64_t> kick_contexts{0};
++  std::atomic<uint64_t> kick_ns{0};
++  std::atomic<uint64_t> kick_max_ns{0};
++  std::atomic<uint64_t> locks{0};
++  std::atomic<uint64_t> lock_contexts{0};
++  std::atomic<uint64_t> lock_ns{0};
++  std::atomic<uint64_t> lock_max_ns{0};
++  std::atomic<int64_t> last_ms{0};
++  // Work split (audio_xma_in_worker).
++  std::atomic<uint64_t> contexts_worker{0};  // decoded by the XMA Decoder thread
++  std::atomic<uint64_t> contexts_backup{0};    // the ones the kick thread had to finish
++  std::atomic<uint64_t> work_ns{0};            // time the worker spends decoding
++  std::atomic<uint64_t> work_max_ns{0};
++  std::atomic<uint64_t> latency_ns{0};   // from the kick until the context is decoded
++  std::atomic<uint64_t> latency_max_ns{0};
++  std::atomic<uint64_t> latency_n{0};
++};
++
++MeasurementXma g_measurement_xma;
++
++/*
++ * Contexts a kick has just enabled that the worker has not served yet: 320 bits in 10 words.
++ * Marking is one atomic operation and walking them takes no lock, so the game thread pays almost
++ * nothing to notify. The kick time is stored to measure the latency until the data is ready.
++ */
++constexpr uint32_t kPendingWords = 10;  // 320 contexts / 32
++std::atomic<uint32_t> g_pending[kPendingWords];
++std::atomic<int64_t> g_pending_from_ns{0};
++
++int64_t NowNs() {
++  using namespace std::chrono;
++  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++void MarkPending(uint32_t context_id) {
++  g_pending[context_id / 32].fetch_or(1u << (context_id % 32), std::memory_order_release);
++}
++
++// Returns true if this thread takes the context; only one can.
++bool TakePending(uint32_t context_id) {
++  const uint32_t bit = 1u << (context_id % 32);
++  return (g_pending[context_id / 32].fetch_and(~bit, std::memory_order_acquire) & bit) != 0;
++}
++
++int64_t NowMsXma() {
++  using namespace std::chrono;
++  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++uint64_t FromNs(const std::chrono::steady_clock::time_point& before) {
++  using namespace std::chrono;
++  return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - before).count());
++}
++
++void MaxXma(std::atomic<uint64_t>& max, uint64_t value) {
++  uint64_t previous = max.load(std::memory_order_relaxed);
++  while (value > previous && !max.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {
++  }
++}
++
++void ReportXma() {
++  const int64_t now = NowMsXma();
++  int64_t last = g_measurement_xma.last_ms.load(std::memory_order_relaxed);
++  if (last == 0) {
++    g_measurement_xma.last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed);
++    return;
++  }
++  if (now - last < 10000 ||
++      !g_measurement_xma.last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++    return;
++  }
++  const uint64_t kicks = g_measurement_xma.kicks.exchange(0, std::memory_order_relaxed);
++  const uint64_t kick_contexts = g_measurement_xma.kick_contexts.exchange(0, std::memory_order_relaxed);
++  const uint64_t kick_ns = g_measurement_xma.kick_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t kick_max = g_measurement_xma.kick_max_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t locks = g_measurement_xma.locks.exchange(0, std::memory_order_relaxed);
++  const uint64_t lock_contexts = g_measurement_xma.lock_contexts.exchange(0, std::memory_order_relaxed);
++  const uint64_t lock_ns = g_measurement_xma.lock_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t lock_max = g_measurement_xma.lock_max_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t of_the_worker = g_measurement_xma.contexts_worker.exchange(0, std::memory_order_relaxed);
++  const uint64_t of_the_backup = g_measurement_xma.contexts_backup.exchange(0, std::memory_order_relaxed);
++  const uint64_t work_ns = g_measurement_xma.work_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t work_max = g_measurement_xma.work_max_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t latency_ns = g_measurement_xma.latency_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t latency_max = g_measurement_xma.latency_max_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t latency_n = g_measurement_xma.latency_n.exchange(0, std::memory_order_relaxed);
++  REXLOG_INFO("[xma] on the calling thread, {:.1f} s: kicks {} with {} contexts decoded, {:.1f} ms (max "
++              "{:.2f} ms); locks {} with {} contexts, {:.1f} ms waiting (max {:.2f} ms)",
++              double(now - last) / 1000.0, kicks, kick_contexts, double(kick_ns) / 1e6, double(kick_max) / 1e6,
++              locks, lock_contexts, double(lock_ns) / 1e6, double(lock_max) / 1e6);
++  REXLOG_INFO("[xma] split (mode {}): worker {} contexts in {:.1f} ms (max {:.2f} ms), fallback of the "
++              "kick thread {}; from the kick to the data ready mean {:.0f} us and max {:.2f} ms ({} measurements)",
++              REXCVAR_GET(audio_xma_in_worker), of_the_worker, double(work_ns) / 1e6,
++              double(work_max) / 1e6, of_the_backup,
++              latency_n ? double(latency_ns) / double(latency_n) / 1e3 : 0.0, double(latency_max) / 1e6,
++              latency_n);
++}
++
++}  // namespace
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 144-149 theirs 300-324
+-    for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
+-      XmaContext& context = contexts_[n];
+-      bool worked = context.Work();
+-      if (worked) {
+-        context.SignalWorkDone();
+-        PROFILE_XMA_FRAME_DECODED();
++    // First the ones a kick has just enabled: they are reached without walking all 320 or touching their
++    // locks.
++    bool pending_was = false;
++    for (uint32_t word = 0; word < kPendingWords && worker_running_; ++word) {
++      uint32_t bits = g_pending[word].load(std::memory_order_acquire);
++      uint32_t index = 0;
++      while (rex::bit_scan_forward(bits, &index)) {
++        const uint32_t n = word * 32 + index;
++        bits &= ~(1u << index);
++        if (!TakePending(n)) {
++          continue;  // the kick thread took it (mode 2)
++        }
++        pending_was = true;
++        const auto before = std::chrono::steady_clock::now();
++        XmaContext& context = contexts_[n];
++        const bool worked = context.Work();
++        const uint64_t ns = FromNs(before);
++        if (worked) {
++          context.SignalWorkDone();
++          PROFILE_XMA_FRAME_DECODED();
++          g_measurement_xma.contexts_worker.fetch_add(1, std::memory_order_relaxed);
++          g_measurement_xma.work_ns.fetch_add(ns, std::memory_order_relaxed);
++          MaxXma(g_measurement_xma.work_max_ns, ns);
++        }
++        did_work = did_work || worked;
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 151-151 theirs 326-349
+-      did_work = did_work || worked;
++    }
++    if (pending_was) {
++      // From the kick to the data being written: the latency the game could notice.
++      const int64_t from = g_pending_from_ns.load(std::memory_order_acquire);
++      if (from) {
++        const uint64_t latency = uint64_t(NowNs() - from);
++        g_measurement_xma.latency_ns.fetch_add(latency, std::memory_order_relaxed);
++        g_measurement_xma.latency_n.fetch_add(1, std::memory_order_relaxed);
++        MaxXma(g_measurement_xma.latency_max_ns, latency);
++      }
++    }
++    // Full sweep as a safety net: it is how it used to work, and it serves any context left enabled
++    // without a mark. Only when there were no pending ones, so the 320 locks are not walked after every
++    // kick and the fast loop keeps the work being counted.
++    if (!pending_was) {
++      for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
++        XmaContext& context = contexts_[n];
++        bool worked = context.Work();
++        if (worked) {
++          context.SignalWorkDone();
++          PROFILE_XMA_FRAME_DECODED();
++        }
++        did_work = did_work || worked;
++      }
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 296-297 theirs 494-518
+-    // Decode inline. waiting on the worker sweep stalls the realtime
+-    // audio thread 50-100ms during kick bursts.
++    /*
++     * Who decodes (measured on the console).
++     *
++     * The thread requesting the kick used to decode right here, because waiting for the worker's sweep
++     * stalled the audio for 50-100 ms. But on the console that thread is the game's audio server, it
++     * runs at 0x2D (below the GPU ring, 0x2C) and the ring preempts it in the middle of decoding:
++     * 1,555 kicks/s, 17.3 % of a core and peaks of 14.39 ms, when the buffer cushion is 10.7 ms.
++     *
++     * The worker runs at 0x2B, above the ring. When notified before anything is decoded, on the Switch
++     * it starts immediately (it preempts the kick requester) and the game, which does not wait for
++     * notifications but polls the context sleeping 50 us per iteration, finds the data already written.
++     */
++    const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
++    const auto kick_before = std::chrono::steady_clock::now();
++    uint64_t kick_contexts = 0;
++    if (worker_mode != 0) {
++      uint32_t marked = kicked_value;
++      for (int i = 0; marked && i < 32; ++i, marked >>= 1) {
++        if (marked & 1) {
++          MarkPending(base_context_id + i);
++        }
++      }
++      g_pending_from_ns.store(NowNs(), std::memory_order_release);
++      work_event_->Set();
++    }
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 302-301 theirs 523-534
++        // Mode 1: the worker does everything. Mode 2: only what the worker has not already taken is
++        // finished here, without waiting for it (useful on the PC, where it has priority over nobody).
++        if (worker_mode == 1) {
++          continue;
++        }
++        if (worker_mode == 2 && !TakePending(context_id)) {
++          continue;  // the worker has taken it
++        }
++        ++kick_contexts;
++        if (worker_mode != 0) {
++          g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
++        }
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 307-307 theirs 540-552
+-    work_event_->Set();
++    // Measurement only: how much decoding right here costs the thread requesting the kick.
++    const uint64_t kick_ns = FromNs(kick_before);
++    g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed);
++    g_measurement_xma.kick_contexts.fetch_add(kick_contexts, std::memory_order_relaxed);
++    g_measurement_xma.kick_ns.fetch_add(kick_ns, std::memory_order_relaxed);
++    MaxXma(g_measurement_xma.kick_max_ns, kick_ns);
++    if (worker_mode == 0) {
++      // With the worker already notified above, repeating the notification leaves the (auto-reset) event
++      // signaled after its iteration and costs a full sweep of the 320 contexts per kick, 1,555 times per
++      // second.
++      work_event_->Set();
++    }
++    ReportXma();
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 313-312 theirs 558-559
++    const auto lock_before = std::chrono::steady_clock::now();
++    uint64_t lock_contexts = 0;
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 317-316 theirs 564-564
++        ++lock_contexts;
+
+### masseffect-nx/sdk/src/audio/xma_decoder.cpp
+@@ base 325-324 theirs 573-580
++    // Measurement only: how long the thread requesting the lock waits for the worker to release the
++    // context.
++    const uint64_t lock_ns = FromNs(lock_before);
++    g_measurement_xma.locks.fetch_add(1, std::memory_order_relaxed);
++    g_measurement_xma.lock_contexts.fetch_add(lock_contexts, std::memory_order_relaxed);
++    g_measurement_xma.lock_ns.fetch_add(lock_ns, std::memory_order_relaxed);
++    MaxXma(g_measurement_xma.lock_max_ns, lock_ns);
++    ReportXma();
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 20-19 theirs 20-20
++#include <spdlog/async.h>
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 36-35 theirs 48-50
++REXCVAR_DEFINE_STRING(log_network, "", "Log",
++                      "Switch: also send every log line (and stdout/stderr, e.g. NVK's messages) over TCP to this "
++                      "host:port, for watching a run live (e.g. <host>:28771). Empty = off");
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 134-133 theirs 293-298
++// true once the spdlog thread pool is up (see log_async).
++bool g_async_ready = false;
++
++// true when g_file_sink is the non-blocking sink (log_nonblocking).
++bool g_file_sink_nonblocking = false;
++
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 137-137 theirs 302-310
+-  auto logger = std::make_shared<spdlog::logger>(name, sinks.begin(), sinks.end());
++  std::shared_ptr<spdlog::logger> logger;
++  if (g_async_ready) {
++    // The logging thread only enqueues; formatting and writing are done by the spdlog thread.
++    logger = std::make_shared<spdlog::async_logger>(name, sinks.begin(), sinks.end(),
++                                                    spdlog::thread_pool(),
++                                                    spdlog::async_overflow_policy::block);
++  } else {
++    logger = std::make_shared<spdlog::logger>(name, sinks.begin(), sinks.end());
++  }
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 228-228 theirs 401-418
+-  if (!resolved_path.empty()) {
++  if (!resolved_path.empty() && REXCVAR_GET(log_nonblocking)) {
++    log_nb::NonblockingFileSinkOptions opts;
++    opts.path = resolved_path;
++    opts.max_file_bytes = static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024;
++    opts.max_files = static_cast<size_t>(REXCVAR_GET(log_max_files));
++    opts.ring_bytes = static_cast<size_t>(REXCVAR_GET(log_nonblocking_buffer_kb)) * 1024;
++    opts.interval_ms = static_cast<uint32_t>(REXCVAR_GET(log_nonblocking_interval_ms));
++    opts.writer_priority = REXCVAR_GET(log_nonblocking_priority);
++    // Cores 0-1: core 2 is the one masseffect_exclusive_core gives to the game's main thread.
++    opts.writer_core_mask = 0x3;
++    if (auto sink = log_nb::CreateNonblockingFileSink(opts)) {
++      sink->set_level(spdlog::level::trace);
++      sink->set_pattern(config.file_pattern);
++      g_file_sink = sink;
++      g_file_sink_nonblocking = true;
++    }
++  }
++  if (!resolved_path.empty() && !g_file_sink) {
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 263-262 theirs 472-485
++
++  // Straight to the default logger ("core"): the REXLOG macros could re-enter g_mutex, held here.
++  if (auto* core_logger = spdlog::default_logger_raw()) {
++    if (g_file_sink_nonblocking) {
++      core_logger->info("[log] non-blocking file log: ring {} KB, batch every {} ms, writer priority 0x{:X}, "
++                        "cores 0-1{}",
++                        REXCVAR_GET(log_nonblocking_buffer_kb), REXCVAR_GET(log_nonblocking_interval_ms),
++                        REXCVAR_GET(log_nonblocking_priority),
++                        REXCVAR_GET(log_async) ? " (log_async ignored)" : "");
++    } else if (REXCVAR_GET(log_nonblocking) && !resolved_path.empty()) {
++      core_logger->warn("[log] log_nonblocking: the non-blocking sink could not start; using the synchronous "
++                        "file sink");
++    }
++  }
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 281-281 theirs 504-506
+-  spdlog::shutdown();
++  spdlog::shutdown();  // also joins the async pool thread
++  g_async_ready = false;
++  g_file_sink_nonblocking = false;
+
+### masseffect-nx/sdk/src/core/logging.cpp
+@@ base 296-295 theirs 521-524
++  // The non-blocking sink's flush() only wakes its writer; an explicit flush (orderly exit) must leave
++  // everything in the file, so drain it from this thread.
++  if (g_file_sink_nonblocking)
++    log_nb::DrainNonblockingFileSink();
+
+### masseffect-nx/sdk/src/ui/overlay/debug_overlay.cpp
+@@ base 13-12 theirs 13-13
++#include <rex/platform.h>
+
+### masseffect-nx/sdk/src/ui/overlay/debug_overlay.cpp
+@@ base 15-14 theirs 16-20
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <fstream>
++#include <iomanip>
+
+### masseffect-nx/sdk/src/ui/overlay/debug_overlay.cpp
+@@ base 22-21 theirs 28-34
++namespace {
++// Live debug overlays (queried by the Switch input driver).
++std::atomic<int> g_debug_overlays{0};
++}  // namespace
++
++bool DebugOverlayOpen() { return g_debug_overlays.load(std::memory_order_relaxed) > 0; }
++
+
+### masseffect-nx/sdk/src/ui/overlay/debug_overlay.cpp
+@@ base 23-23 theirs 36-38
+-    : ImGuiDialog(imgui_drawer), stats_provider_(std::move(stats_provider)) {}
++    : ImGuiDialog(imgui_drawer), stats_provider_(std::move(stats_provider)) {
++  g_debug_overlays.fetch_add(1, std::memory_order_relaxed);
++}
+
+### masseffect-nx/sdk/src/ui/overlay/debug_overlay.cpp
+@@ base 25-25 theirs 40-131
+-DebugOverlayDialog::~DebugOverlayDialog() {}
++DebugOverlayDialog::~DebugOverlayDialog() { g_debug_overlays.fetch_sub(1, std::memory_order_relaxed); }
++
++// On the TV there is no touch screen to drag it with. With L and R held, the right stick moves it at
++// the UI's pace, which repaints continuously while it is open. The position is restored when it opens
++// and saved one second after it stops moving, also when it was dragged with a finger.
++void DebugOverlayDialog::PositionBeforeBegin(ImGuiIO& io) {
++  if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) {
++    return;
++  }
++  if (!position_loaded_) {
++    position_loaded_ = true;
++    if (!position_file_.empty()) {
++      std::ifstream f(position_file_);
++      float x = 0.0f;
++      float y = 0.0f;
++      if (f >> x >> y && x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) {
++        position_x_ = saved_x_ = x;
++        position_y_ = saved_y_ = y;
++        position_known_ = true;
++        position_apply_ = true;
++      }
++    }
++  }
++  // When the screen size changes (console <-> TV) it is put back at its fractional position.
++  if (io.DisplaySize.x != display_w_ || io.DisplaySize.y != display_h_) {
++    display_w_ = io.DisplaySize.x;
++    display_h_ = io.DisplaySize.y;
++    position_apply_ = position_known_;
++  }
++  const auto analog = [&io](ImGuiKey key) { return io.KeysData[key - ImGuiKey_NamedKey_BEGIN].AnalogValue; };
++  const bool lr = ImGui::IsKeyDown(ImGuiKey_GamepadL1) && ImGui::IsKeyDown(ImGuiKey_GamepadR1);
++  const float dx = analog(ImGuiKey_GamepadRStickRight) - analog(ImGuiKey_GamepadRStickLeft);
++  const float dy = analog(ImGuiKey_GamepadRStickDown) - analog(ImGuiKey_GamepadRStickUp);
++  moved_by_stick_ = false;
++  if (lr && position_known_ && (dx != 0.0f || dy != 0.0f)) {
++    // At full tilt, 80 % of the screen height per second, on both axes.
++    const float step = 0.8f * io.DisplaySize.y * io.DeltaTime;
++    position_x_ += dx * step / io.DisplaySize.x;
++    position_y_ += dy * step / io.DisplaySize.y;
++    position_apply_ = true;
++    moved_by_stick_ = true;
++    last_move_time_ = ImGui::GetTime();
++  }
++  if (position_apply_) {
++    position_apply_ = false;
++    position_x_ = std::clamp(position_x_, 0.0f, 1.0f);
++    position_y_ = std::clamp(position_y_, 0.0f, 1.0f);
++    ImGui::SetNextWindowPos(ImVec2(position_x_ * io.DisplaySize.x, position_y_ * io.DisplaySize.y),
++                            ImGuiCond_Always);
++  }
++}
++
++void DebugOverlayDialog::PositionAfterBegin(ImGuiIO& io) {
++  if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) {
++    return;
++  }
++  // Fully inside the screen: when moving it, dragging it or switching from the console to the TV.
++  const ImVec2 pos = ImGui::GetWindowPos();
++  const ImVec2 size = ImGui::GetWindowSize();
++  const float x = std::clamp(pos.x, 0.0f, std::max(0.0f, io.DisplaySize.x - size.x));
++  const float y = std::clamp(pos.y, 0.0f, std::max(0.0f, io.DisplaySize.y - size.y));
++  const bool outside = x != pos.x || y != pos.y;
++  if (!position_known_) {
++    // First time without a saved position: take the current one, without writing anything.
++    position_x_ = saved_x_ = x / io.DisplaySize.x;
++    position_y_ = saved_y_ = y / io.DisplaySize.y;
++    position_known_ = true;
++    position_apply_ = outside;
++    return;
++  }
++  // ImGui rounds the position to the pixel: with the stick the fraction is kept, so that a gentle tilt
++  // moves it too. Without the stick and more than one pixel from where it was placed, a finger has
++  // dragged it.
++  const bool dragged = !moved_by_stick_ && (std::abs(x - position_x_ * io.DisplaySize.x) > 1.0f ||
++                                               std::abs(y - position_y_ * io.DisplaySize.y) > 1.0f);
++  if (outside || dragged) {
++    position_x_ = x / io.DisplaySize.x;
++    position_y_ = y / io.DisplaySize.y;
++    position_apply_ = outside;  // corrected on the next frame
++  }
++  if (dragged) {
++    last_move_time_ = ImGui::GetTime();
++  }
++  if (!position_file_.empty() && ImGui::GetTime() - last_move_time_ > 1.0 &&
++      (std::abs(position_x_ - saved_x_) > 1e-3f || std::abs(position_y_ - saved_y_) > 1e-3f)) {
++    std::ofstream f(position_file_, std::ios::trunc);
++    f << std::fixed << std::setprecision(4) << position_x_ << ' ' << position_y_ << '\n';
++    // Even if the write fails: it is not retried every frame.
++    saved_x_ = position_x_;
++    saved_y_ = position_y_;
++  }
++}
+
+### masseffect-nx/sdk/src/ui/rex_app.cpp
+@@ base 435-441 theirs 471-484
+-    if (!achievement_notification_) {
+-      achievement_notification_ =
+-          std::shared_ptr<ui::AchievementNotificationDialog>(CreateAchievementNotificationDialog());
+-    }
+-    if (achievement_notification_ && achievement_notification_listener_ == 0 && runtime_ &&
+-        runtime_->kernel_state()) {
+-      std::weak_ptr<ui::AchievementNotificationDialog> notification = achievement_notification_;
++    /*
++     * The achievements notification is created when needed, not at startup.
++     *
++     * An ImGuiDialog registers itself in the ImGuiDrawer in its constructor and stays there for its
++     * whole life. And as soon as the Presenter sees one UI drawer registered, it stops presenting from
++     * the game thread and asks the UI thread to paint, which coalesces the requests: the mailbox ends
++     * up discarding half of the frames with their GPU work already done.
++     *
++     * Measured on the console: this dialog (which draws nothing until an achievement pops) was created
++     * 0.7 s after startup and dragged presentation down from ~18 to ~9 images per second for the whole
++     * session. By creating it only when the first event arrives, the game presents every frame it
++     * renders.
++     */
++    if (achievement_notification_listener_ == 0 && runtime_ && runtime_->kernel_state()) {
+
+### masseffect-nx/sdk/src/ui/rex_app.cpp
+@@ base 443-446 theirs 486-496
+-          [notification](const rex::system::AchievementEvent& event) {
+-            if (auto dialog = notification.lock()) {
+-              dialog->Push(event);
+-            }
++          [this](const rex::system::AchievementEvent& event) {
++            rex::system::AchievementEvent copy = event;
++            app_context().CallInUIThreadDeferred([this, copy]() {
++              if (!achievement_notification_) {
++                achievement_notification_ = std::shared_ptr<ui::AchievementNotificationDialog>(
++                    CreateAchievementNotificationDialog());
++              }
++              if (achievement_notification_) {
++                achievement_notification_->Push(copy);
++              }
++            });
+
+### masseffect-nx/sdk/src/graphics/vulkan/command_processor.cpp
+@@ base 4680-4679 theirs 4748-4755
++    // Read only written_length: do not invalidate the unused tail of an
++    // allocation that can grow in 16 MB blocks. If the alignment exceeds the
++    // known size of the buffer, keep the full range of the allocation.
++    const VkDeviceSize invalidate_size = rex::round_up(
++        VkDeviceSize(written_length), vulkan_device->properties().nonCoherentAtomSize);
++    if (invalidate_size <= readback.sizes[read_index]) {
++      readback_memory_range.size = invalidate_size;
++    }
+
+### masseffect-nx/sdk/src/graphics/command_processor.cpp
+@@ base 622-621 theirs 634-670
++
++  /*
++   * Publish the read pointer while executing, not only at the end
++   *
++   * The read pointer used to be written once, after draining the whole batch.
++   * And the game watches it in a tight loop to know how much room it has left in
++   * the ring: measured on the console, the guest main thread spent 70% of its
++   * time spinning in two guest functions that do exactly that, waits on
++   * this word.
++   *
++   * The result was that the two threads took turns instead of overlapping: the
++   * guest filled the ring and stopped, we drained it, and so on. That is why
++   * total CPU stayed at 185% of 400% with the main thread at 95% and the GPU
++   * thread at 49%: neither could make progress while the other was working.
++   *
++   * Real hardware does not do that: it releases the pointer as it consumes, and
++   * how often is set by the game itself in CP_RB_CNTL (RB_BLKSZ). That value was
++   * already stored in read_ptr_update_freq_ by EnableReadPointerWriteBack, but
++   * it was not used anywhere: the TODO below had been there from the start. It
++   * is used now.
++   *
++   * Publishing too often is safe: no handler keeps a pointer into the ring for
++   * later. The only one that might seem to, the one that loads shader
++   * microcode, copies it to a std::vector before returning.
++   */
++  const uint32_t words_ring = primary_buffer_size_ / uint32_t(sizeof(uint32_t));
++  /*
++   * A small floor so as not to write after every packet: the guest is spinning
++   * on that same word from another core, and every write invalidates its cache
++   * line. With 0x20 words it is published about fifty times more often than
++   * writing it only at the end of the batch, which is plenty.
++   */
++  const uint32_t step = read_ptr_update_freq_ ? (read_ptr_update_freq_ < 0x20u ? 0x20u
++                                                                              : read_ptr_update_freq_)
++                                              : 0x100u;
++  uint32_t published = read_index;
++
+
+### masseffect-nx/sdk/src/graphics/command_processor.cpp
+@@ base 628-627 theirs 677-687
++    }
++
++    if (read_ptr_writeback_ptr_) {
++      const uint32_t now = uint32_t(reader.read_offset() / sizeof(uint32_t));
++      // The ring wraps around, so the subtraction is masked with the size.
++      const uint32_t advanced = (now - published) & (words_ring - 1);
++      if (advanced >= step) {
++        memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
++                                         now);
++        published = now;
++      }
+
+### masseffect-nx/sdk/src/graphics/vulkan/pipeline_cache.cpp
+@@ base 1329-1328 theirs 1349-1370
++    // Alpha is scalar on Xenos. Color factors selected in the alpha slot are
++    // therefore evaluated using the corresponding alpha channel rather than
++    // being passed to Vulkan as vector color factors.
++    static const PipelineBlendFactor kBlendFactorAlphaMap[32] = {
++        /*  0 */ PipelineBlendFactor::kZero,
++        /*  1 */ PipelineBlendFactor::kOne,
++        /*  2 */ PipelineBlendFactor::kZero,  // ?
++        /*  3 */ PipelineBlendFactor::kZero,  // ?
++        /*  4 */ PipelineBlendFactor::kSrcAlpha,
++        /*  5 */ PipelineBlendFactor::kOneMinusSrcAlpha,
++        /*  6 */ PipelineBlendFactor::kSrcAlpha,
++        /*  7 */ PipelineBlendFactor::kOneMinusSrcAlpha,
++        /*  8 */ PipelineBlendFactor::kDstAlpha,
++        /*  9 */ PipelineBlendFactor::kOneMinusDstAlpha,
++        /* 10 */ PipelineBlendFactor::kDstAlpha,
++        /* 11 */ PipelineBlendFactor::kOneMinusDstAlpha,
++        /* 12 */ PipelineBlendFactor::kConstantAlpha,
++        /* 13 */ PipelineBlendFactor::kOneMinusConstantAlpha,
++        /* 14 */ PipelineBlendFactor::kConstantAlpha,
++        /* 15 */ PipelineBlendFactor::kOneMinusConstantAlpha,
++        /* 16 */ PipelineBlendFactor::kSrcAlphaSaturate,
++    };
+
+### masseffect-nx/sdk/src/graphics/vulkan/pipeline_cache.cpp
+@@ base 1335-1335 theirs 1377-1377
+-        kBlendFactorMap[uint32_t(blend_control.alpha_srcblend)];
++        kBlendFactorAlphaMap[uint32_t(blend_control.alpha_srcblend)];
+
+### masseffect-nx/sdk/src/graphics/vulkan/pipeline_cache.cpp
+@@ base 1337-1337 theirs 1379-1379
+-        kBlendFactorMap[uint32_t(blend_control.alpha_destblend)];
++        kBlendFactorAlphaMap[uint32_t(blend_control.alpha_destblend)];
+
+### masseffect-nx/sdk/src/system/xthread.cpp
+@@ base 902-902 theirs 949-955
+-    REXSYS_WARN("Too few processor cores - scheduling will be wonky");
++    // Once. With fewer than 6 cores it warned on every call, and the
++    // GPU interrupt makes that call on every vblank: on Switch, 60 warnings per
++    // second written and flushed to the SD (29,771 in six minutes).
++    static std::atomic<bool> warned{false};
++    if (!warned.exchange(true)) {
++      REXSYS_WARN("Too few processor cores - scheduling will be wonky");
++    }
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_instance.cpp
+@@ base 12-11 theirs 12-12
++#include <mutex>
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_instance.cpp
+@@ base 167-166 theirs 188-192
++#endif
++#ifdef VK_USE_PLATFORM_VI_NN
++    // #63.
++    requested_extensions.emplace("VK_NN_vi_surface",
++                                 &vulkan_instance->extensions_.ext_NN_vi_surface);
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_instance.cpp
+@@ base 441-440 theirs 467-471
++#ifdef VK_USE_PLATFORM_VI_NN
++  if (vulkan_instance->extensions_.ext_NN_vi_surface) {
++#include <rex/ui/vulkan/functions/instance_nn_vi_surface.inc>
++  }
++#endif
+
+### masseffect-nx/sdk/src/ui/vulkan/vulkan_instance.cpp
+@@ base 566-565 theirs 597-614
++  // Some implementation warnings (such as MoltenVK's per-pipeline primitive
++  // restart notice) repeat for every object and flood the log, rotating away
++  // the context of real failures. Log each distinct message a few times only.
++  if (callback_data->pMessage &&
++      !(message_severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)) {
++    static std::mutex repeat_mutex;
++    static std::unordered_map<std::string, uint32_t> repeat_counts;
++    constexpr uint32_t kMaxRepeats = 3;
++    std::lock_guard<std::mutex> lock(repeat_mutex);
++    uint32_t& count = repeat_counts[callback_data->pMessage];
++    if (++count > kMaxRepeats) {
++      return VK_FALSE;
++    }
++    if (count == kMaxRepeats) {
++      REXLOG_INFO("Further repeats of the next Vulkan message are suppressed");
++    }
++  }
++
+
+### masseffect-nx/sdk/src/input/input_system.cpp
+@@ base 12-11 theirs 12-12
++#include <chrono>
+
+### masseffect-nx/sdk/src/input/input_system.cpp
+@@ base 31-30 theirs 41-43
++REXCVAR_DEFINE_BOOL(input_rumble, false, "Input",
++                    "Controller vibration (off by default: controllers only get "
++                    "zero vibration). true = the game's vibration");
+
+### masseffect-nx/sdk/src/input/input_system.cpp
+@@ base 82-81 theirs 95-113
++  /*
++   * At most one enumeration every 50 ms.
++   *
++   * Stack sampling found the thread that prepares each game frame spending 5.8 % of its time
++   * inside SetState (vibration), and every game call to the controller went through here:
++   * three new vectors and a query to each driver, several times per frame. A controller is not
++   * connected or disconnected 30 times per second; with 50 ms a new controller shows up before
++   * anyone notices. The first call always enumerates.
++   */
++  {
++    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                              std::chrono::steady_clock::now().time_since_epoch())
++                              .count();
++    const int64_t last = last_refresh_ns_.load(std::memory_order_relaxed);
++    if (last != 0 && !devices_.empty() && now - last < 50000000) {
++      return;
++    }
++    last_refresh_ns_.store(now, std::memory_order_relaxed);
++  }
+
+### masseffect-nx/sdk/src/input/input_system.cpp
+@@ base 271-270 theirs 303-308
++  // input_rumble = false: the game still sees its call serviced, but the controllers only
++  // receive zero vibration.
++  X_INPUT_VIBRATION no_rumble{};
++  if (!REXCVAR_GET(input_rumble)) {
++    vibration = &no_rumble;
++  }
+
+### masseffect-nx/sdk/src/graphics/vulkan/render_target_cache.cpp
+@@ base 1733-1733 theirs 1755-1755
+-      return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
++      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+
+### masseffect-nx/sdk/src/ui/imgui_drawer.cpp
+@@ base 20-19 theirs 20-20
++#include <rex/platform.h>
+
+### masseffect-nx/sdk/src/ui/imgui_drawer.cpp
+@@ base 411-411 theirs 437-437
+-  float physical_to_logical = float(window_->GetMediumDpi()) / float(window_->GetDpi());
++  const float physical_to_logical = PhysicalToLogical(window_);
+
+### masseffect-nx/sdk/src/ui/imgui_drawer.cpp
+@@ base 645-645 theirs 686-686
+-  float physical_to_logical = float(window_->GetMediumDpi()) / float(window_->GetDpi());
++  const float physical_to_logical = PhysicalToLogical(window_);
+
+### masseffect-nx/sdk/CMakeLists.txt
+@@ base 134-134 theirs 144-146
+-    -ffp-model=strict
++    # GCC has no -ffp-model. What matters is no FP contraction: with it, GCC
++    # fuses multiply-add into FMA on aarch64 and results drift from the PPC.
++    $<IF:$<CXX_COMPILER_ID:GNU>,-ffp-contract=off,-ffp-model=strict>
+
+### masseffect-nx/sdk/src/core/clock_posix.cpp
+@@ base 2-3 theirs 2-7
+- * @file        core/clock_posix.cpp
+- * @brief       POSIX platform clock implementations
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2019 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
+
+### masseffect-nx/sdk/src/core/clock_posix.cpp
+@@ base 5-6 theirs 9-9
+- * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
+- * @license     BSD 3-Clause License
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+
+### masseffect-nx/sdk/src/core/clock_posix.cpp
+@@ base 9-9 theirs 12-11
+-#include <rex/assert.h>
+
+### masseffect-nx/sdk/src/core/CMakeLists.txt
+@@ base 15-14 theirs 15-15
++    log_nonblocking.cpp
+
+### masseffect-nx/sdk/src/ui/CMakeLists.txt
+@@ base 115-115 theirs 128-127
+-    SDL3::SDL3
+
+### masseffect-nx/sdk/src/ui/CMakeLists.txt
+@@ base 124-123 theirs 139-145
++    target_compile_definitions(rexui PRIVATE REX_HAS_FIDELITYFX_SDK=1)
++endif()
++
++# The CAS and FSR1 (EASU/RCAS) output shaders are precompiled SPIR-V in src/ui/shaders/vulkan_spirv and need no AMD source tree: enable
++# those effects without the FidelityFX SDK (the temporal FSR2/FSR3 effects stay off: they need the runtime below).
++option(REXGLUE_UPSCALE_SHADERS "Enable the cas/fsr output effects (precompiled shaders only, no FidelityFX SDK)" OFF)
++if(REXGLUE_UPSCALE_SHADERS)
+
+### masseffect-nx/sdk/src/system/runtime.cpp
+@@ base 300-300 theirs 316-316
+-  auto abs_game_root = std::filesystem::absolute(game_data_root_);
++  auto abs_game_root = AbsoluteHostRoot(game_data_root_);
+
+### masseffect-nx/sdk/src/system/runtime.cpp
+@@ base 327-327 theirs 343-343
+-    auto abs_update_root = std::filesystem::absolute(update_data_root_);
++    auto abs_update_root = AbsoluteHostRoot(update_data_root_);
+
+### masseffect-nx/sdk/src/graphics/vulkan/shared_memory.cpp
+@@ base 340-340 theirs 356-357
+-      access_mask = VK_ACCESS_SHADER_READ_BIT;
++      // The resolve writes here: make those writes visible before the next use.
++      access_mask = VK_ACCESS_SHADER_WRITE_BIT;
+
+### masseffect-nx/sdk/src/audio/CMakeLists.txt
+@@ base 14-16 theirs 14-13
+-    # SDL backend
+-    sdl/sdl_audio_system.cpp
+-    sdl/sdl_audio_driver.cpp
+
+### masseffect-nx/sdk/src/audio/CMakeLists.txt
+@@ base 39-39 theirs 43-43
+-    PUBLIC rexcore SDL3::SDL3
++    PUBLIC rexcore
+
+### masseffect-nx/sdk/src/system/CMakeLists.txt
+@@ base 45-44 theirs 45-45
++    indirect_dispatch.cpp
+
+### masseffect-nx/sdk/src/system/CMakeLists.txt
+@@ base 86-86 theirs 93-92
+-        SDL3::SDL3
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 44-44 theirs 44-43
+-    sdl3
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 67-67 theirs 71-74
+-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${submodule}/.git")
++    # Fork change: the third-party sources are fetched by tools/fetch_thirdparty.py instead of
++    # being git submodules, so check for a populated directory rather than a .git entry.
++    file(GLOB _submodule_files "${CMAKE_CURRENT_SOURCE_DIR}/${submodule}/*")
++    if(NOT _submodule_files)
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 69-70 theirs 76-77
+-            "Git submodule '${submodule}' is not initialized.\n"
+-            "Please run: git submodule update --init --recursive\n"
++            "Third-party source '${submodule}' is missing.\n"
++            "Please run: python tools/fetch_thirdparty.py\n"
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 406-406 theirs 427-427
+-#=============================================================================
++# =============================================================================
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 409-409 theirs 430-431
+-#=============================================================================
++# Fork addition: also the WMV3 decoder (for games with WMV cutscenes) (config_masseffect_wmv3.h)
++# =============================================================================
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 642-641 theirs 664-705
++    # Fork addition: WMV3 (VC-1 main profile) and what it selects
++    ${FFMPEG_DIR}/libavcodec/vc1dec.c
++    ${FFMPEG_DIR}/libavcodec/vc1_block.c
++    ${FFMPEG_DIR}/libavcodec/vc1_loopfilter.c
++    ${FFMPEG_DIR}/libavcodec/vc1_mc.c
++    ${FFMPEG_DIR}/libavcodec/vc1_pred.c
++    ${FFMPEG_DIR}/libavcodec/vc1.c
++    ${FFMPEG_DIR}/libavcodec/vc1data.c
++    ${FFMPEG_DIR}/libavcodec/vc1dsp.c
++    ${FFMPEG_DIR}/libavcodec/msmpeg4dec.c
++    ${FFMPEG_DIR}/libavcodec/msmpeg4.c
++    ${FFMPEG_DIR}/libavcodec/msmpeg4data.c
++    ${FFMPEG_DIR}/libavcodec/wmv2dsp.c
++    ${FFMPEG_DIR}/libavcodec/wmv2data.c
++    ${FFMPEG_DIR}/libavcodec/h263dec.c
++    ${FFMPEG_DIR}/libavcodec/h263.c
++    ${FFMPEG_DIR}/libavcodec/ituh263dec.c
++    ${FFMPEG_DIR}/libavcodec/mpeg4video.c
++    ${FFMPEG_DIR}/libavcodec/mpeg4videodec.c
++    ${FFMPEG_DIR}/libavcodec/h263data.c
++    ${FFMPEG_DIR}/libavcodec/h263_parser.c
++    ${FFMPEG_DIR}/libavcodec/h263dsp.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideo.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideodsp.c
++    ${FFMPEG_DIR}/libavcodec/rl.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideo_motion.c
++    ${FFMPEG_DIR}/libavcodec/mpegutils.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideodata.c
++    ${FFMPEG_DIR}/libavcodec/mpegpicture.c
++    ${FFMPEG_DIR}/libavcodec/mpeg_er.c
++    ${FFMPEG_DIR}/libavcodec/error_resilience.c
++    ${FFMPEG_DIR}/libavcodec/qpeldsp.c
++    ${FFMPEG_DIR}/libavcodec/blockdsp.c
++    ${FFMPEG_DIR}/libavcodec/h264qpel.c
++    ${FFMPEG_DIR}/libavcodec/intrax8.c
++    ${FFMPEG_DIR}/libavcodec/intrax8dsp.c
++    ${FFMPEG_DIR}/libavcodec/h264chroma.c
++    ${FFMPEG_DIR}/libavcodec/hpeldsp.c
++    ${FFMPEG_DIR}/libavcodec/me_cmp.c
++    ${FFMPEG_DIR}/libavcodec/videodsp.c
++    ${FFMPEG_DIR}/libavcodec/pixblockdsp.c
++    ${FFMPEG_DIR}/libavcodec/startcode.c
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 661-660 theirs 725-737
++        # Fork addition: WMV3 initializations (C only: no assembly on the PC)
++        ${FFMPEG_DIR}/libavcodec/x86/blockdsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h263dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h264chroma_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h264_qpel.c
++        ${FFMPEG_DIR}/libavcodec/x86/hpeldsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/me_cmp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/mpegvideo.c
++        ${FFMPEG_DIR}/libavcodec/x86/mpegvideodsp.c
++        ${FFMPEG_DIR}/libavcodec/x86/pixblockdsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/qpeldsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vc1dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/videodsp_init.c
+
+### masseffect-nx/sdk/thirdparty/CMakeLists.txt
+@@ base 675-674 theirs 752-764
++        # Fork addition: NEON for WMV3
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264chroma_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264cmc_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264qpel_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264qpel_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/hpeldsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/hpeldsp_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/idctdsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/pixblockdsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/pixblockdsp_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/videodsp_init.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/vc1dsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/neon/mpegvideo.c
+

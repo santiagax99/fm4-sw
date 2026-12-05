@@ -1,0 +1,20 @@
+--- a/rustc-switch-wrapper.sh
++++ b/rustc-switch-wrapper.sh
+@@ -28,6 +28,17 @@
+     RUSTC_BIN="$(command -v rustc)"
+ fi
+
++# On an x86-64 Linux host rustc defaults to x86-64: give the Switch (cross) invocations,
++# recognised by their devkitA64 linker, the AArch64 target. Build-machine invocations
++# (proc macros, linker=cc) keep the host target.
++if [ -z "$RUST_TARGET" ]; then
++    for arg in "$@"; do
++        case "$arg" in
++            *linker=*aarch64-none-elf-gcc*) RUST_TARGET=aarch64-unknown-linux-gnu ;;
++        esac
++    done
++fi
++
+ # Meson's compiler probe only needs a runnable host binary.  Real Mesa Rust
+ # targets retain the devkitA64 linker and use the ELF target selected above.
+ for arg in "$@"; do

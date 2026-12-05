@@ -1,0 +1,30 @@
+# fm4-switch
+
+> A homebrew port of Forza Motorsport 4 (Xbox 360) to the Nintendo Switch by static recompilation. A tool translates the game's PowerPC code to C++ ahead of time and links it into a native Switch .nro (Atmosphere, Vulkan on Mesa NVK). It builds on fm4-static-recomp and the ShiftGlue/ReXGlue SDK. This repository holds the engineering log, patches onto the pinned upstream projects, and the build, run and analysis tooling. It contains no game data and no binaries. You need your own copy of the game.
+
+## Start here
+
+- [README](README.md): overview, status, architecture diagram, build from scratch, FAQ
+- [AGENTS.md](AGENTS.md): rules, layout, build and test commands for AI agents
+- [Docs map](docs/README.md): which file answers which question
+
+## Documentation
+
+- [Status](docs/status.md): current numbers and open items ([machine-readable](docs/status.json))
+- [Architecture](docs/architecture.md): prior art, pinned bases, the Horizon layer
+- [Build](docs/build.md): build machine, patches, SDK and NRO builds, SD card layout
+- [Performance](docs/performance.md): GPU, CPU, audio, shaders, ZCULL, transfers
+- [Memory](docs/memory.md): heap, headroom and the 4 GB budget
+- [Stability](docs/stability.md): crashes and fixes
+- [Autopilot](docs/autopilot.md): the game's AI driving the player's car for repeatable runs
+- [History](docs/history.md): emulator bring-up and dated notes
+
+## Code and tooling
+
+- [Patches](patches/): diffs onto shiftglue-sdk d16189f, fm4-static-recomp 160ef51, Mesa, Ryujinx, plus the Rev 1 hook file
+- [Tools](tools/README.md): scripts for builds, Linux reference runs, console driving and analysis
+
+## Optional
+
+- [Changelog](CHANGELOG.md): progress by day
+- [License](LICENSE) and [NOTICE](NOTICE): BSD-3-Clause and per-patch upstream licenses

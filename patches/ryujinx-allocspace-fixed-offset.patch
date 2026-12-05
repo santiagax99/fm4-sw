@@ -1,0 +1,13 @@
+--- a/src/Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvHostAsGpu/NvHostAsGpuDeviceFile.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvHostAsGpu/NvHostAsGpuDeviceFile.cs
+@@ -133,7 +133,9 @@
+                     if (!regionInUse)
+                     {
+                         _memoryAllocator.AllocateRange(arguments.Offset, size, freeAddressStartPosition);
+-                        address = freeAddressStartPosition;
++                        // A fixed reservation is at the requested offset; freeAddressStartPosition is only
++                        // the allocator's bookkeeping (NVK maps at the offset it reserved).
++                        address = arguments.Offset;
+                     }
+                     else
+                     {

@@ -1,0 +1,13 @@
+upstream/
+research/
+build/
+*.nro
+*.nsp
+out/
+emu/
+game/
+.build.lock
+tools/__pycache__/
+tools/local.env
+ops/
+CLAUDE.local.md

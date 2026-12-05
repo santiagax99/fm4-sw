@@ -1,0 +1,76 @@
+{
+  "updated": "2026-12-05",
+  "project": "fm4-switch",
+  "console_results": {
+    "resolution": "960x540",
+    "date": "2026-12-05",
+    "nro": "05004991",
+    "fps": {
+      "career_menu": 17.8,
+      "career_menu_mean": 19.6,
+      "race_cockpit": 26.1,
+      "race_bumper": 30.2
+    },
+    "note": "Career menu 17.8 is the median (mean 19.6). The bumper figure is from the second race entry in one boot, which confirms the fiber teardown fix. Earlier comparison on NRO 7b853d1d with per-draw timing: S-nofast menu 18.2 / cockpit 24.8; S-fast menu 15.0 / cockpit 22.7. Per-run details are in docs/performance.md.",
+    "nro_sha256": "05004991607adb56e0c1fe384ee4f17f310651830c21e0f70dfe1c1768a13482",
+    "launch": "A (log 169)",
+    "config": "S-nofast: texture-sign specialization on, spirv_fast_pixel_math off, fh1_fold_transfer_spec = true; menus and races at 960x540, menu shadow cuts and race shadow cuts on, mirror off"
+  },
+  "bases": {
+    "shiftglue-sdk": {
+      "base": "d16189f",
+      "patched_with": "patches/shiftglue-switch-port.patch",
+      "port_head": "6ef8b5f"
+    },
+    "fm4-static-recomp": {
+      "base": "160ef51",
+      "patched_with": "patches/fm4-static-recomp-switch.patch",
+      "port_head": "b392f61"
+    },
+    "masseffect-nx": {
+      "base": "650e14e"
+    },
+    "mesa-switch": {
+      "base": "d4a00ea0ab3",
+      "patches": [
+        "masseffect-nx mesa/mesa-switch-masseffect.patch",
+        "patches/mesa-switch-rust-target.patch",
+        "patches/mesa-switch-va-low.patch",
+        "patches/mesa-switch-build-opt2.patch"
+      ]
+    }
+  },
+  "flags_code_defaults": {
+    "fm4_autopilot": false,
+    "fm4_native_audio": 0,
+    "fm4_native_math": 0,
+    "fm4_ai_physics": 0,
+    "fm4_frame_rate": 120,
+    "fm4_render_size": "",
+    "fm4_race_cost_cuts": false,
+    "fm4_mirror": true,
+    "fm4_xmem_lzx_native": false,
+    "fm4_level_of_detail": "console",
+    "xma_lazy_decoder_state": true,
+    "nvk_bo_cache_mb": 16,
+    "nvk_zcull_load": -1,
+    "malloc_census_kb": 0,
+    "audio_guest_callback_interval": 1,
+    "fh1_fold_resolve_spec": true,
+    "fm4_present_threshold": 100,
+    "fm4_other_car_min_lod": -1,
+    "content_install_dir": "",
+    "fh1_debug_skip_transfers": "24 transfer pairs (Switch build only; empty turns it off)"
+  },
+  "flags_note": "Defaults as compiled into the patched sources at the port heads above; a console run's config file can override them. The console reference config uses fm4_render_size=960x540, fm4_ai_physics=3. fm4_autopilot must never be enabled on a real career save.",
+  "open_items": [
+    "Frame rate in the career menu and the cockpit view is below the native rate",
+    "Console check of the combined heap-headroom build (target about 400 MB after a 2-lap Nordschleife; projection 340-355 MB)",
+    "ZCULL work not merged; nvk_zcull_load is an inert cvar",
+    "Some audio streams (music) can still drag",
+    "Intermittent Atmosphere panics at guest start",
+    "Several Horizon performance features of masseffect-nx are not ported",
+    "No release builds (generated game code cannot be distributed)"
+  ],
+  "docs": "docs/README.md"
+}

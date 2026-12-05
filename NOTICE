@@ -1,0 +1,43 @@
+fm4-switch: third-party licenses
+
+The original files of this repository (documentation, scripts, notes) are under the BSD 3-Clause
+license in LICENSE. The files in patches/ are modifications of other projects' code; the parts they
+add to or change in that code stay under the license of the project they modify. The copyright
+notices of those projects must be kept wherever the patched code is redistributed.
+
+patches/shiftglue-switch-port.patch
+  Modifies shiftglue-sdk (branch fm4-static-recomp, base d16189f).
+  BSD 3-Clause. Copyright (c) 2026, Tom Clay; Copyright (c) 2026, i2kiselev. Portions are derived
+  from the Xenia project: Copyright (c) 2022, Ben Vanik and Xenia project contributors
+  (https://xenia.jp), same terms.
+  The Horizon (Switch) files the patch adds come from the sdk/ directory of masseffect-nx
+  (https://github.com/nebadasSwifty/masseffect-nx, base 650e14e), whose notices declare that layer
+  (author: StevensND) BSD 3-Clause as part of the SDK. The GPL-3.0 parts of masseffect-nx (app/,
+  tools/, tests/, installer/, docs/) are not used in this repository.
+
+patches/fm4-static-recomp-switch.patch, patches/fm4-rev1-main-xex.toml
+  Modify fm4-static-recomp (base 160ef51).
+  BSD 3-Clause. Copyright (c) 2026, i2kiselev. Some files of that project are adapted from Pinyon
+  Shift (BSD 3-Clause, Copyright (c) 2026, Pinyon Shift contributors); see its
+  THIRD_PARTY_NOTICES.md.
+
+patches/mesa-switch-rust-target.patch, patches/mesa-switch-va-low.patch,
+patches/mesa-switch-build-opt2.patch
+  Modify mesa-switch (Mesa NVK for Horizon, https://github.com/danfromtico/mesa-switch, base
+  d4a00ea0ab3). Mesa is under the MIT license (per file); the patches follow it.
+
+patches/ryujinx-*.patch
+  Modify Ryubing/Ryujinx 1.4.0. MIT license; the patches follow it.
+
+patches/masseffect-nx-ffmpeg-switch-config.patch
+  Changes a configuration header of the FFmpeg copy bundled with the ReXGlue SDK (fetched by
+  masseffect-nx's tools/fetch_thirdparty.py). FFmpeg is under LGPL-2.1-or-later (configured
+  without GPL parts); this patch follows that license.
+
+Build-time tools (not part of this repository)
+  The build scripts call a few files from a local masseffect-nx checkout
+  (tools/switch/cmake/switch-devkitA64.cmake, tools/extract_iso.py, mesa/build_mesa_docker.sh),
+  which are licensed by that project (GPL-3.0 for the first two). They are used as separate
+  programs on the build machine and are not copied or redistributed here.
+
+No game data, generated game code, keys or save files are part of this repository.

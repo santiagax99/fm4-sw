@@ -1,0 +1,7 @@
+# Code generation options for speed, the safe subset of masseffect-nx app/perf_overrides.toml: guest
+# registers as C++ locals instead of PPCContext fields, so the compiler can keep them in host registers.
+# Root keys: they must stay outside any table.
+cr_as_local = true
+non_volatile_as_local = true
+xer_as_local = true
+ctr_as_local = true

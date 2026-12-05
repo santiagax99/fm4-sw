@@ -1,0 +1,16 @@
+--- a/src/nouveau/horizon/nouveau_horizon_device.c
++++ b/src/nouveau/horizon/nouveau_horizon_device.c
+@@ -207,6 +207,13 @@
+    device->va_start = heap_start;
+    device->va_end = heap_end;
+    util_vma_heap_init(&device->va_heap, heap_start, heap_end - heap_start);
++   /* Switch emulators (Eden, Ryujinx) reject GPU mappings at the top of the
++    * address space, where the heap allocates by default. NVK_SWITCH_VA_LOW
++    * allocates from the bottom instead; unset, the hardware behaviour is
++    * unchanged. */
++   if (os_get_option("NVK_SWITCH_VA_LOW") != NULL)
++      device->va_heap.alloc_high = false;
++
+    return NOUVEAU_HORIZON_SUCCESS;
+ }
+

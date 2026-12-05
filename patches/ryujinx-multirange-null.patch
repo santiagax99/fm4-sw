@@ -1,0 +1,36 @@
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs b/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+index 83869ed..b493cf7 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+@@ -812,7 +812,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         {
+             if (range.Count > 1)
+             {
+-                return GetBuffer(range, stage, write).GetRange(range);
++                return GetBuffer(range, stage, write)?.GetRange(range) ?? default;
+             }
+             else
+             {
+@@ -832,7 +832,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         {
+             if (range.Count > 1)
+             {
+-                return GetBuffer(range, stage, write).GetRange(range);
++                return GetBuffer(range, stage, write)?.GetRange(range) ?? default;
+             }
+             else
+             {
+@@ -857,6 +857,13 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+                 Buffer subBuffer = _buffers.FindOverlap(subRange.Address, subRange.Size);
+ 
++                // fm4-switch: NVKs shaders do not follow NVNs storage buffer conventions, so a
++                // range guessed from them may cover memory with no buffer. Skip it instead of crashing.
++                if (subBuffer == null)
++                {
++                    continue;
++                }
++
+                 subBuffer.SynchronizeMemory(subRange.Address, subRange.Size);
+ 
+                 if (write)

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Upstream build scripts call `docker`; this machine has rootless podman instead.
+exec podman "$@"

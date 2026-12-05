@@ -1,0 +1,11 @@
+--- a/sdk/thirdparty/FFmpeg/config.h
++++ b/sdk/thirdparty/FFmpeg/config.h
+@@ -10,6 +10,8 @@
+ #else
+ #include "config_macos_x86_64.h"
+ #endif
++#elif defined(__SWITCH__)
++#include "config_switch_aarch64.h"
+ #elif defined(__gnu_linux__)
+ #if defined(__aarch64__)
+ #include "config_linux_aarch64.h"

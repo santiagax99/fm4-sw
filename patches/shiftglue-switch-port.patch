@@ -8431,7 +8431,7 @@ index 0000000..225ec82
 +    diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
 +}
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index e6c4cea..5439433 100644
+index e6c4cea..de30556 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -35,7 +35,13 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
@@ -8585,7 +8585,17 @@ index e6c4cea..5439433 100644
          continue;
        }
  
-@@ -1356,7 +1417,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1229,6 +1290,9 @@ struct ThreadStartData {
+   Thread* thread_obj;
+ };
+ 
++// Joins the thread once it has exited (defined below, before ThreadStartRoutine).
++static void ReapAfterExit(pthread_t thread);
++
+ template <>
+ class PosixCondition<Thread> : public PosixConditionBase {
+   enum class State {
+@@ -1356,7 +1420,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
        SetAndroidPreApi26Name(name);
        PinAndroidNamedThread(pthread_gettid_np(thread_), name);
        rex::perf::NoteNamedThread(pthread_gettid_np(thread_), name);
@@ -8594,7 +8604,7 @@ index e6c4cea..5439433 100644
        PinAndroidNamedThread(tid_, name);
        rex::perf::NoteNamedThread(tid_, name);
  #endif
-@@ -1376,6 +1437,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1376,6 +1440,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
  #if defined(__APPLE__)
    uint32_t system_id() const { return static_cast<uint32_t>(pthread_mach_thread_np(thread_)); }
@@ -8606,7 +8616,7 @@ index e6c4cea..5439433 100644
  #else
    uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
  #endif
-@@ -1456,7 +1522,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1456,7 +1525,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    void set_priority(int new_priority) {
      WaitStarted();
@@ -8615,7 +8625,7 @@ index e6c4cea..5439433 100644
      // Real-time policies need privileges neither an Android app nor a desktop
      // process normally has, so the guest's priorities (THREAD_PRIORITY_*, up
      // to 15 for time critical) map to nice -10 (most urgent) .. +4. Android
-@@ -1523,7 +1589,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1523,7 +1592,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
      // Wakes an event-driven alertable wait; the signal below covers code that
      // drains callbacks from the signal handler.
      waiter_.Notify();
@@ -8630,7 +8640,7 @@ index e6c4cea..5439433 100644
      // macOS has no sigqueue/pthread_sigqueue; pthread_kill delivers the signal
      // without the sigval payload.
      int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
-@@ -1579,6 +1651,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1579,6 +1654,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
      --suspend_count_;
      if (suspend_count_ == 0 && state_ == State::kSuspended) {
        state_ = State::kRunning;
@@ -8646,7 +8656,7 @@ index e6c4cea..5439433 100644
        // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
        sem_post(suspend_sem_ptr());
      }
-@@ -1606,8 +1687,21 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1606,8 +1690,21 @@ class PosixCondition<Thread> : public PosixConditionBase {
        return true;
      }
  
@@ -8668,6 +8678,35 @@ index e6c4cea..5439433 100644
    }
  
    void Terminate(int exit_code) {
+@@ -1636,6 +1733,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       NotifyAllLocked();
+     }
+     if (is_current_thread) {
++      ReapAfterExit(pthread_self());
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+     } else {
+ #if REX_PLATFORM_ANDROID
+@@ -1669,17 +1767,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
+   static void* ThreadStartRoutine(void* parameter);
+   inline bool signaled() const override { return signaled_; }
+   inline void post_execution() override {
+-    // Every satisfied wait on an exited thread lands here (under mutex_);
+-    // reap it once. Joining twice is undefined, and bionic aborts on it
+-    // ("invalid pthread_t passed to pthread_join") when a guest waits on the
+-    // same thread handle again.
++    // Every satisfied wait on an exited thread lands here (under mutex_). The
++    // reaper thread joins the pthread (joining twice is undefined), so this
++    // only releases the suspend semaphore once.
+     if (reaped_) {
+       return;
+     }
+     reaped_ = true;
+-    if (thread_) {
+-      pthread_join(thread_, nullptr);
+-    }
+ #if defined(__APPLE__)
+     if (suspend_sem_ != SEM_FAILED) {
+       sem_close(suspend_sem_);
 @@ -1785,7 +1879,9 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
    if (deadline == std::chrono::steady_clock::time_point::max()) {
      return kAlertablePollSlice;
@@ -8688,7 +8727,50 @@ index e6c4cea..5439433 100644
      // android_thread_cores (linux_thread_cores) placement wins over the generic preference.
      if (PinAndroidNamedThread(handle_.tid(), name())) {
        return true;
-@@ -2130,7 +2226,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -2109,6 +2205,42 @@ class PosixThread : public PosixConditionHandle<Thread> {
+ 
+ thread_local PosixThread* current_thread_ = nullptr;
+ 
++// A joinable pthread keeps its stack (16 MiB for a guest thread) and, on the Switch, its kernel
++// thread until it is joined, and libnx has no pthread_detach. Many threads exit without a waiter,
++// so one reaper thread joins every thread created here once it has returned.
++static void ReapAfterExit(pthread_t thread) {
++  static std::mutex mutex;
++  static std::condition_variable cv;
++  static std::deque<pthread_t> pending;
++  static const bool started = [] {
++    pthread_attr_t attr;
++    if (pthread_attr_init(&attr) != 0) return false;
++    pthread_attr_setstacksize(&attr, 64 * 1024);
++    pthread_t reaper;
++    const bool ok = pthread_create(&reaper, &attr, [](void*) -> void* {
++      for (;;) {
++        std::unique_lock<std::mutex> lock(mutex);
++        cv.wait(lock, [] { return !pending.empty(); });
++        const pthread_t done = pending.front();
++        pending.pop_front();
++        lock.unlock();
++        pthread_join(done, nullptr);
++      }
++      return nullptr;
++    }, nullptr) == 0;
++    pthread_attr_destroy(&attr);
++    return ok;
++  }();
++  if (!started) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(mutex);
++    pending.push_back(thread);
++  }
++  cv.notify_one();
++}
++
+ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+ #if !REX_PLATFORM_ANDROID
+   if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr) != 0) {
+@@ -2130,7 +2262,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
    current_thread_condition_ = &thread->handle_;
    {
      std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
@@ -8697,7 +8779,15 @@ index e6c4cea..5439433 100644
      thread->handle_.tid_ = static_cast<pid_t>(syscall(SYS_gettid));
  #endif
      thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
-@@ -2233,10 +2329,10 @@ void set_current_thread_name(const std::string_view name) {
+@@ -2167,6 +2299,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+ 
+   current_thread_ = nullptr;
+   current_thread_condition_ = nullptr;
++  ReapAfterExit(pthread_self());
+   return nullptr;
+ }
+ 
+@@ -2233,10 +2366,10 @@ void set_current_thread_name(const std::string_view name) {
      current_thread_->condition().SetAndroidPreApi26Name(name);
    }
    PinAndroidNamedThread(gettid(), name);
@@ -133367,7 +133457,7 @@ index 2d13ac8..c3f22be 100644
    if (native_handle_ == -1) {
      return X_STATUS_UNSUCCESSFUL;
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index 9102700..c4621a8 100644
+index 9102700..84a0e98 100644
 --- a/src/system/xthread.cpp
 +++ b/src/system/xthread.cpp
 @@ -16,6 +16,7 @@
@@ -133520,6 +133610,15 @@ index 9102700..c4621a8 100644
      runtime::ThreadState::Bind(thread_state_.get());
  
      // Set thread ID override. This is used by logging.
+@@ -672,7 +769,7 @@ X_STATUS XThread::Create() {
+ #endif
+   if (!thread_) {
+     // TODO(benvanik): translate error?
+-    REXSYS_ERROR("CreateThread failed");
++    REXSYS_ERROR("CreateThread failed: start {:08X}", creation_params_.start_address);
+     return X_STATUS_NO_MEMORY;
+   }
+ 
 @@ -693,9 +790,13 @@ X_STATUS XThread::Create() {
          creation_params_.creation_flags, cpu_index);
    }

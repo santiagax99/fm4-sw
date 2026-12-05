@@ -18,7 +18,9 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 - New cvar `audio_capture_file` writes every mixer frame to a file. It is off by default. A converter to WAV and an
   LD_PRELOAD CPU sampler with a report are in `tools/`.
 - The game logs "UI screen: <name> (scene N)" for each UI scene it creates (new hook `Fm4UiSceneCreate`, Rev 1).
-- Patches regenerated: shiftglue-sdk `39b04ee`, fm4-static-recomp `d67770e`.
+- A reaper thread joins every exited host thread. Before, unjoined threads kept their stacks and (on the Switch) their kernel
+  threads, and the console could fail with CreateThread C0000017 after a few races. Checked on the Linux reference only.
+- Patches regenerated: shiftglue-sdk `b8df25d`, fm4-static-recomp `d67770e`.
 
 ## 0.1.0 - 2026-12-05
 

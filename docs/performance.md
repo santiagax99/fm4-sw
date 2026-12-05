@@ -1933,3 +1933,56 @@ New notes on this topic go at the end of this file.
   - Next cut: load that texture once a frame. It costs 1.09 ms on the console now, so one load a
     frame saves about 0.7 ms, and no load (if the content does not change) saves 1.1 ms. The
     first step is to find which game code writes it and how often its content changes.
+
+
+- **Main pass pixel shaders ranked, and the implicit LOD test** (2026-12-05).
+  - Source: the console's per-draw profile of the cockpit lap (NRO 7b853d1d, S-nofast). The
+    NAK columns come from the same shaders compiled for GM20B (SM50).
+
+    | pixel/vertex shader | console ms a frame | draws | us a draw | NAK instructions | GPRs | `txd` |
+    |---|---|---|---|---|---|---|
+    | `B85E/8D05` car paint | 1.87 | 16 | 116 | 1764 | 64 | 17 |
+    | `E97A/50FD` | 1.84 | 1 | 1840 | 471 | 24 | 5 |
+    | `3279/4EE5` interior | 1.57 | 5 | 314 | 700 | n/a | n/a |
+    | `D5D4/918A` interior | 1.31 | 7 | 187 | 585 | 40 | 6 |
+    | `35C7/98BC` | 1.24 | 101 | 12 | 410 | 32 | n/a |
+    | `F717/BA39` | 1.07 | 3 | 355 | 474 | 32 | 5 |
+    | `6E34/1F07` | 0.89 | 70 | 13 | 335 | 32 | 1 |
+    | `7BB5/4BB7` | 0.75 | 67 | 11 | 141 | 24 | 0 |
+    | `49E6/A779` | 0.75 | 27 | 28 | 757 | 64 | 7 |
+
+  - A precision change is not a lever on this GPU. NAK has no FP16 (`HFMA2`) encoder for SM50,
+    so half precision gives the same code.
+  - The car paint shader uses `txd` (sampling with explicit gradients) 17 times. `txd` is slow
+    on Maxwell. The existing cvar `spirv_implicit_lod_2d` turns these 2D samples into
+    implicit LOD samples.
+  - Test on the Linux reference, Catalunya GP pack, the same route and save with and without
+    `spirv_implicit_lod_2d`:
+
+    | view | main pass RTX ms, off | on | change |
+    |---|---|---|---|
+    | bumper | 2.67 | 1.93 | -28 % |
+    | cockpit | 3.06 | 1.96 | -36 % |
+
+  - The cockpit shots at 10, 30, 50 and 70 % of lap 2 show no visible mip errors.
+  - Next step: a console A/B of `spirv_implicit_lod_2d` (a config change only). RTX ms do not
+    predict the console's shader cost, so only the console number decides.
+  - Other candidates for later:
+    - Specialize `B85E` on its bool constants. This removes the label dispatch loop.
+    - Specialize the untextured interior shaders on render state (alpha test, alpha to
+      coverage, gamma).
+
+- **The k_8_8 512x512 texture: resolves now write it directly** (2026-12-05).
+  - The texture is the cars' ground shadow map. It is not written by the CPU. The game
+    resolves the color target `0/7/1x/c0` into it, one part a frame over 4 frames: the top half
+    of the base, the bottom half, then the mip levels 256x256 down to 8x8.
+  - Each resolve made the texture outdated, and each use reloaded it. The texture cache had
+    no direct write view for 2-byte texels.
+  - Change: the resolve shader writes pack 7 (k_8_8) texels through an `R16_UINT` storage view
+    of the texture, base and mips. It is active with `fh1_resolve_to_textures`, and for the mips
+    also `fh1_resolve_to_mips_cubes_16_16`.
+  - Result on the Linux reference, Tsukuba traffic route: all pack 7 resolves write the texture
+    directly. The `L f10 512x512` loads went from 2.7 a frame to 0. No Vulkan validation errors.
+    The car ground shadows look the same as before.
+  - Expected console gain: up to 1.09 ms a frame (the cost of those loads). Not measured on the
+    console yet.

@@ -13,7 +13,11 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 - New option `fm4_other_car_min_lod`: a coarser LOD floor for the other cars in races.
 - The runtime exits with code 2 on a command-line parse error. Before, one repeated option made it drop every
   option and run with the defaults.
-- Patches regenerated: shiftglue-sdk `6ef8b5f`, fm4-static-recomp `b392f61`.
+- Resolves in the k_8_8 format now write straight into the texture through an R16_UINT view. The shadow map of the
+  cars no longer reloads every frame (Linux reference).
+- New cvar `audio_capture_file` writes every mixer frame to a file. It is off by default. A converter to WAV and an
+  LD_PRELOAD CPU sampler with a report are in `tools/`.
+- Patches regenerated: shiftglue-sdk `39b04ee`, fm4-static-recomp `b392f61`.
 
 ## 0.1.0 - 2026-12-05
 

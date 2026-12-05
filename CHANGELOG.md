@@ -20,7 +20,7 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 - The game logs "UI screen: <name> (scene N)" for each UI scene it creates (new hook `Fm4UiSceneCreate`, Rev 1).
 - A reaper thread joins every exited host thread. Before, unjoined threads kept their stacks and (on the Switch) their kernel
   threads, and the console could fail with CreateThread C0000017 after a few races. Checked on the Linux reference only.
-- Patches regenerated: shiftglue-sdk `b8df25d`, fm4-static-recomp `d67770e`.
+- Patches regenerated: shiftglue-sdk `9b3ee9e`, fm4-static-recomp `d67770e`.
 
 ## 0.1.0 - 2026-12-05
 

@@ -3,8 +3,9 @@
 
 Serves the Xvfb framebuffer (Xvfb -fbdir: an XWD file) as PNG frames on an auto-refreshing page,
 with gamepad buttons that append steps to the game's input script (scripted_input.h: "<start
-seconds> <duration> <control>", times from process start). Listens on 127.0.0.1 only; reach it
-with `ssh -L 8765:localhost:8765 <server>` and open http://localhost:8765/.
+seconds> <duration> <control>", times from process start). Listens on 127.0.0.1 by default; reach it
+with `ssh -L 8765:localhost:8765 <server>` and open http://localhost:8765/. FM4_VIEW_BIND=0.0.0.0
+opens it to the LAN (no password: trusted home network only).
 Usage: fm4-linux-view.py [run-dir] [port]
        fm4-linux-view.py --displays :7,:8,:9,:10 [port]   (2x2 grid of X displays, no gamepad buttons)"""
 import json
@@ -342,4 +343,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    ThreadingHTTPServer((os.environ.get("FM4_VIEW_BIND", "127.0.0.1"), PORT), Handler).serve_forever()

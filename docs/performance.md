@@ -1982,7 +1982,7 @@ New notes on this topic go at the end of this file.
     of the texture, base and mips. It is active with `fh1_resolve_to_textures`, and for the mips
     also `fh1_resolve_to_mips_cubes_16_16`.
   - Result on the Linux reference, Tsukuba traffic route: all pack 7 resolves write the texture
-    directly. The `L f10 512x512` loads went from 2.7 a frame to 0. No errors in the game log (the validation layer was not loaded). NRO 985e1aa0 and the Linux reference build confirm the result on the shared tree.
+    directly. The `L f10 512x512` loads went from 2.7 a frame to 0. No errors in the game log (the validation layer was not loaded). NRO 985e1aa0 and the Linux reference build confirm the result on the shared tree (source state: fm4-static-recomp d67770e, shiftglue-sdk 39b04ee).
     The car ground shadows look the same as before.
   - Expected console gain: up to 1.09 ms a frame (the cost of those loads). Not measured on the
     console yet.

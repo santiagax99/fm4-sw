@@ -25,7 +25,7 @@
     "fm4-static-recomp": {
       "base": "160ef51",
       "patched_with": "patches/fm4-static-recomp-switch.patch",
-      "port_head": "b392f61"
+      "port_head": "d67770e"
     },
     "masseffect-nx": {
       "base": "650e14e"

@@ -723,3 +723,9 @@ registers = ["r3"]
 address = 0x82687860
 name = "Fm4RaceCameraSet"
 registers = ["r3", "r4"]
+
+# UI screen log (src/game_hooks.cpp), Rev 1 only: entry of CUI4SceneFactory::CreateScene sub_824BCE70 (r3 the factory, r4 the scene index; the factory's table holds the scene name at +8 + 8*index).
+[[midasm_hook]]
+address = 0x824BCE70
+name = "Fm4UiSceneCreate"
+registers = ["r3", "r4"]

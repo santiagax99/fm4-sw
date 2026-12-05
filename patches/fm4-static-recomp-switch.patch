@@ -3749,7 +3749,7 @@ index 0000000..46b9b43
 +  }
 +}
 diff --git a/src/game_hooks.cpp b/src/game_hooks.cpp
-index 396bbb5..87e0ea8 100644
+index 396bbb5..3f00370 100644
 --- a/src/game_hooks.cpp
 +++ b/src/game_hooks.cpp
 @@ -123,13 +123,45 @@ REXCVAR_DEFINE_STRING(fm4_physics_log, "", "Forza Motorsport 4",
@@ -4238,6 +4238,25 @@ index 396bbb5..87e0ea8 100644
  }
  
  // The clip rectangle (left, top, right, bottom at r1 + 0xE0) of a recorded
+@@ -1207,6 +1508,18 @@ void Fm4RaceMenuSceneDestroyed(PPCRegister& r3) {
+   REXLOG_INFO("Race menu scene destroyed {:08X}", r3.u32);
+ }
+ 
++// 0x824BCE70 is CUI4SceneFactory::CreateScene (r3 the factory, r4 the scene index); the factory's table holds the name pointer at +8 + 8*index.
++void Fm4UiSceneCreate(PPCRegister& r3, PPCRegister& r4) {
++  FM4_HOOK_CENSUS();
++  const uint32_t index = r4.u32 & 0xFFFF;
++  if (index >= 250) return;
++  uint8_t* const base = rex::system::kernel_state()->memory()->virtual_membase();
++  const uint32_t name_ptr = LoadGuestWord(base, r3.u32 + 8 + 8 * index);
++  if (name_ptr == 0 || name_ptr >= 0xE0000000) return;
++  const char* const name = reinterpret_cast<const char*>(base + name_ptr);
++  REXLOG_INFO("UI screen: {} (scene {})", std::string_view(name, strnlen(name, 64)), index);
++}
++
+ namespace {
+ 
+ thread_local uint32_t t_look_spring = 0;
 diff --git a/src/game_hooks.h b/src/game_hooks.h
 index aaa3645..d95bce5 100644
 --- a/src/game_hooks.h

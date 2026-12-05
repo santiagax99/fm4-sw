@@ -17,7 +17,8 @@ Releases come first. The daily log follows. Details and per-run numbers are in
   cars no longer reloads every frame (Linux reference).
 - New cvar `audio_capture_file` writes every mixer frame to a file. It is off by default. A converter to WAV and an
   LD_PRELOAD CPU sampler with a report are in `tools/`.
-- Patches regenerated: shiftglue-sdk `39b04ee`, fm4-static-recomp `b392f61`.
+- The game logs "UI screen: <name> (scene N)" for each UI scene it creates (new hook `Fm4UiSceneCreate`, Rev 1).
+- Patches regenerated: shiftglue-sdk `39b04ee`, fm4-static-recomp `d67770e`.
 
 ## 0.1.0 - 2026-12-05
 

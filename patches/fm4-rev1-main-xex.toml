@@ -729,3 +729,10 @@ registers = ["r3", "r4"]
 address = 0x824BCE70
 name = "Fm4UiSceneCreate"
 registers = ["r3", "r4"]
+
+# Scales UI-embedded 3D preview viewports to the menus' frame (src/game_hooks.cpp): entry of the
+# D3D float SetViewport sub_822FE5E8.
+[[midasm_hook]]
+address = 0x822FE5E8
+name = "Fm4MenuViewportScale"
+context = true

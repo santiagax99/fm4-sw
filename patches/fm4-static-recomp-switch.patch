@@ -3749,7 +3749,7 @@ index 0000000..46b9b43
 +  }
 +}
 diff --git a/src/game_hooks.cpp b/src/game_hooks.cpp
-index 396bbb5..3f00370 100644
+index 396bbb5..84252d7 100644
 --- a/src/game_hooks.cpp
 +++ b/src/game_hooks.cpp
 @@ -123,13 +123,45 @@ REXCVAR_DEFINE_STRING(fm4_physics_log, "", "Forza Motorsport 4",
@@ -3906,18 +3906,20 @@ index 396bbb5..3f00370 100644
  
  using fm4_guest::kControlOffsetTable;
  using fm4_guest::kScenarioManagerPointer;
-@@ -515,6 +586,10 @@ uint32_t ShadowMapSize() {
+@@ -515,6 +586,12 @@ uint32_t ShadowMapSize() {
  
  // The cube's faces render with 4x MSAA: above 512 their colour and depth no
  // longer fit the 10 MB of EDRAM.
 +// fm4_render_size / fm4_menu_render_size: the smallest frame height the game draws at (0: the
 +// game's 720). The tile, which bounds every target's drawing, is that tall.
 +std::atomic<uint32_t> g_min_frame_height{0};
++// The menus' frame size when it is not 1280x720 (0: unchanged); Fm4MenuViewportScale needs it.
++std::atomic<uint32_t> g_menu_frame_width{0}, g_menu_frame_height{0};
 +
  uint32_t ReflectionCubeSize() {
    return uint32_t(std::clamp(REXCVAR_GET(fm4_reflection_cube_size), 256, 512));
  }
-@@ -586,15 +661,23 @@ uint8_t* ScenarioControlValue(uint8_t* membase, uint32_t file, uint32_t id) {
+@@ -586,15 +663,23 @@ uint8_t* ScenarioControlValue(uint8_t* membase, uint32_t file, uint32_t id) {
  // Set while the game renders a car's garage thumbnail.
  std::atomic<bool> g_thumbnail_render{false};
  
@@ -3942,7 +3944,7 @@ index 396bbb5..3f00370 100644
    if (rex::ui::IsTemporalUpscalerActive()) {
      return 2u;
    }
-@@ -613,21 +696,48 @@ void ApplyScenarioFileTiling(uint8_t* membase, const ScenarioFile& file) {
+@@ -613,21 +698,48 @@ void ApplyScenarioFileTiling(uint8_t* membase, const ScenarioFile& file) {
    const std::optional<uint32_t> choice = TilingChoice(file.group);
    for (const uint32_t id : kTilingIds) {
      if (file.tiling[id]) {
@@ -3995,7 +3997,7 @@ index 396bbb5..3f00370 100644
    if (REXCVAR_GET(fm4_full_rate_mirror)) {
      groups[count++] = kFullRateMirror;
    }
-@@ -649,13 +759,59 @@ void ApplyRenderScenarioSettings() {
+@@ -649,13 +761,59 @@ void ApplyRenderScenarioSettings() {
    if (REXCVAR_GET(fm4_crowds_every_race)) {
      groups[count++] = kCrowdsEveryRace;
    }
@@ -4056,7 +4058,7 @@ index 396bbb5..3f00370 100644
    uint64_t mask = 0;
    for (size_t group = 0; group < count; ++group) {
      for (const ScenarioValue& value : groups[group]) {
-@@ -768,8 +924,11 @@ void Fm4MainLoopStep(PPCRegister& r30, PPCRegister& f31) {
+@@ -768,8 +926,11 @@ void Fm4MainLoopStep(PPCRegister& r30, PPCRegister& f31) {
    }
  }
  
@@ -4068,7 +4070,7 @@ index 396bbb5..3f00370 100644
    // A floor on the count, not a higher CarPhysicsUpdateHz: it follows the step a tick really took,
    // whatever FRAME RATE asks for. Set r28 means the hard-coded 239 Hz, which the mod's ini never reaches.
    if ((r28.u32 & 0xFF) == 0) {
-@@ -931,6 +1090,15 @@ void Fm4ReflectionCubeSetup(PPCRegister& r4) {
+@@ -931,6 +1092,15 @@ void Fm4ReflectionCubeSetup(PPCRegister& r4) {
    if (r4.u32 == 256 && size != 256) {
      r4.u64 = size;
    }
@@ -4084,7 +4086,7 @@ index 396bbb5..3f00370 100644
  }
  
  void Fm4ReflectionCubeMemory(PPCRegister& r3, PPCRegister& r26, PPCRegister& r30,
-@@ -983,6 +1151,127 @@ void Fm4ScenarioFileLoaded(PPCRegister& r1, PPCRegister& r31) {
+@@ -983,6 +1153,131 @@ void Fm4ScenarioFileLoaded(PPCRegister& r1, PPCRegister& r31) {
    g_scenario_files.push_back(file);
  }
  
@@ -4163,8 +4165,12 @@ index 396bbb5..3f00370 100644
 +  // menu row's, the race row's where the menus share it (showroom MSAA off), else the game's.
 +  if (own_menu_row) {
 +    g_min_frame_height.store(menu_size.second, std::memory_order_relaxed);
++    g_menu_frame_width.store(menu_size.first, std::memory_order_relaxed);
++    g_menu_frame_height.store(menu_size.second, std::memory_order_relaxed);
 +  } else if (race_size && REXCVAR_GET(fm4_showroom_msaa) == "off") {
 +    g_min_frame_height.store(size.second, std::memory_order_relaxed);
++    g_menu_frame_width.store(size.first, std::memory_order_relaxed);
++    g_menu_frame_height.store(size.second, std::memory_order_relaxed);
 +  }
 +  if (!own_menu_row) {
 +    return;
@@ -4212,7 +4218,7 @@ index 396bbb5..3f00370 100644
  void Fm4ScenarioPush(PPCRegister& r4) {
    FM4_HOOK_CENSUS();
    uint8_t* const membase = rex::system::kernel_state()->memory()->virtual_membase();
-@@ -991,6 +1280,16 @@ void Fm4ScenarioPush(PPCRegister& r4) {
+@@ -991,6 +1286,16 @@ void Fm4ScenarioPush(PPCRegister& r4) {
    for (const ScenarioFile& file : g_scenario_files) {
      if (file.address == address) {
        ApplyScenarioFileTiling(membase, file);
@@ -4229,7 +4235,7 @@ index 396bbb5..3f00370 100644
        if (file.tiling[kTilingScenario]) {
          REXLOG_INFO("Render scenario {:08X} pushed: {} MSAA, tiling {}{}", address,
                      file.group == TilingGroup::kRace ? "race" : "showroom",
-@@ -1000,6 +1299,8 @@ void Fm4ScenarioPush(PPCRegister& r4) {
+@@ -1000,6 +1305,8 @@ void Fm4ScenarioPush(PPCRegister& r4) {
        return;
      }
    }
@@ -4238,7 +4244,59 @@ index 396bbb5..3f00370 100644
  }
  
  // The clip rectangle (left, top, right, bottom at r1 + 0xE0) of a recorded
-@@ -1207,6 +1508,18 @@ void Fm4RaceMenuSceneDestroyed(PPCRegister& r3) {
+@@ -1018,6 +1325,51 @@ void Fm4CommandBufferClipRect(PPCRegister& r1) {
+   StoreGuestWord(rect + 12, y + LoadGuestWord(viewport + 12));
+ }
+ 
++// UI-embedded 3D previews (the Upgrade Shop car preview) place their viewport in the UI's
++// 1280x720 pixels, but with fm4_render_size / fm4_menu_render_size the menus' frame is smaller.
++// The float SetViewport sub_822FE5E8 (f1 X, f2 Y, f3 width, f4 height) gets such rects scaled to
++// the frame.
++void Fm4MenuViewportScale(PPCContext& ctx, uint8_t* /*base*/) {
++  FM4_HOOK_CENSUS();
++  const uint32_t fw = g_menu_frame_width.load(std::memory_order_relaxed);
++  const uint32_t fh = g_menu_frame_height.load(std::memory_order_relaxed);
++  if (fw == 0 || (fw == 1280 && fh == 720)) return;
++  if (fm4_static_recomp::InRaceSession() || g_thumbnail_render.load(std::memory_order_relaxed)) return;
++  const double x = ctx.f1.f64, y = ctx.f2.f64, w = ctx.f3.f64, h = ctx.f4.f64;
++  // Only rects placed in the panel (an origin) are the UI's: full-target viewports at 0,0 keep
++  // their size (other targets, and 65535 for no limit). A rect read back and set again was
++  // scaled already.
++  thread_local double last[4] = {-1, -1, -1, -1};
++  // The game reads the viewport back as integers, so compare within a pixel.
++  const auto near = [](double a, double b) { return std::abs(a - b) < 1.0; };
++  if ((x == 0 && y == 0) ||
++      (near(x, last[0]) && near(y, last[1]) && near(w, last[2]) && near(h, last[3]))) {
++    return;
++  }
++  const double sx = fw / 1280.0, sy = fh / 720.0;
++  ctx.f1.f64 = x * sx;
++  ctx.f2.f64 = y * sy;
++  ctx.f3.f64 = w * sx;
++  ctx.f4.f64 = h * sy;
++  last[0] = ctx.f1.f64;
++  last[1] = ctx.f2.f64;
++  last[2] = ctx.f3.f64;
++  last[3] = ctx.f4.f64;
++  static std::mutex mutex;
++  static uint32_t seen[8][4];
++  static size_t count = 0;
++  std::lock_guard<std::mutex> lock(mutex);
++  if (count >= 8) return;
++  const uint32_t r[4] = {uint32_t(ctx.f1.f64), uint32_t(ctx.f2.f64), uint32_t(ctx.f3.f64),
++                         uint32_t(ctx.f4.f64)};
++  for (size_t i = 0; i < count; ++i) {
++    if (std::memcmp(seen[i], r, sizeof(r)) == 0) return;
++  }
++  std::memcpy(seen[count++], r, sizeof(r));
++  REXLOG_INFO("Menu viewport scaled: {}x{} at {},{} -> {}x{} at {},{}", uint32_t(w), uint32_t(h),
++              uint32_t(x), uint32_t(y), r[2], r[3], r[0], r[1]);
++}
++
+ // The keys tabs name each pad button by what the first player's pad layout makes it do.
+ void Fm4ControllerLayoutApplied(PPCRegister& r4, PPCRegister& r5, PPCRegister& r31) {
+   FM4_HOOK_CENSUS();
+@@ -1207,6 +1559,18 @@ void Fm4RaceMenuSceneDestroyed(PPCRegister& r3) {
    REXLOG_INFO("Race menu scene destroyed {:08X}", r3.u32);
  }
  

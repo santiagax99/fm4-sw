@@ -11,7 +11,7 @@ Vulkan on Mesa NVK.
 This repository is the project's engineering log, patches and tooling. It does **not** contain a
 playable build, game data or generated game code.
 
-> **Work in progress (version 0.1.0, source only).** The game boots on a real console and races
+> **Work in progress (version 0.1.1, source only).** The game boots on a real console and races
 > are playable. Performance is below the game's native frame rate in several scenes, and some parts
 > are still stubs.
 

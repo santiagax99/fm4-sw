@@ -3,7 +3,9 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
-## Unreleased
+## 0.1.1 - 2026-12-11
+
+Second source-only release. It ships no binaries, no game data and no generated game code.
 
 - The Switch build skips 24 EDRAM transfer pairs by default (`fh1_debug_skip_transfers`). The game overwrites
   each destination before it reads it. Transfer passes drop from 529 to 0 a frame in the garage and from 660 to 3
@@ -18,10 +20,13 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 - New cvar `audio_capture_file` writes every mixer frame to a file. It is off by default. A converter to WAV and an
   LD_PRELOAD CPU sampler with a report are in `tools/`.
 - The game logs "UI screen: <name> (scene N)" for each UI scene it creates (new hook `Fm4UiSceneCreate`, Rev 1).
-- A reaper thread joins every exited host thread. Before, unjoined threads kept their stacks and (on the Switch) their kernel
-  threads, and the console could fail with CreateThread C0000017 after a few races. Checked on the Linux reference only.
-- 3D previews inside the UI (for example the shop) now follow the menu render size (new hook `Fm4MenuViewportScale`, Rev 1).
+- A reaper thread joins every exited host thread. Before, unjoined threads kept their stacks. On the Switch they
+  also kept their kernel threads, and the console could fail with CreateThread C0000017 after a few races. Checked on
+  the Linux reference only.
+- 3D previews inside the UI (for example the shop) now follow the menu render size (new hook `Fm4MenuViewportScale`, Rev 1). Checked on the console in the Upgrade Shop (NRO `76f9d921`).
 - Patches regenerated: shiftglue-sdk `9b3ee9e`, fm4-static-recomp `4581390`.
+
+Known gaps: a hang in the replay, overlapping cars in the carousel, and digital throttle and brake input.
 
 ## 0.1.0 - 2026-12-05
 

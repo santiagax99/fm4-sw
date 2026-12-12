@@ -18,7 +18,7 @@ CCACHE_ARGS="-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DCMAKE_C_COMPILER_LAUNCHER=c
 CCACHE_ENV="-e CCACHE_DIR=$P/.ccache -e CCACHE_BASEDIR=$P -e CCACHE_NOHASHDIR=1 -e CCACHE_COMPILERCHECK=content -e CCACHE_MAXSIZE=40G -e CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,pch_defines"
 [ -z "${FM4_NO_CCACHE:-}" ] || { CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER="; CCACHE_ENV=; }
 
-podman run --rm $CCACHE_ENV -v "$P:$P:Z" -w "$P" -e LD_LIBRARY_PATH="$SDK/out/linux-amd64/Release" \
+podman run --rm --network=none $CCACHE_ENV -v "$P:$P:Z" -w "$P" -e LD_LIBRARY_PATH="$SDK/out/linux-amd64/Release" \
   -e FM4="$FM4" -e SDK="$SDK" -e CODEGEN="$CODEGEN" -e OUT="$OUT" -e JOBS="$JOBS" -e CCACHE_ARGS="$CCACHE_ARGS" -e XCXX="${FM4_LINUX_CXXFLAGS:-}" \
   localhost/fm4-host-tools bash -euo pipefail -c '
     cmake -S "$FM4" -B "$OUT" -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR="$SDK" \

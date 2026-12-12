@@ -12,7 +12,7 @@ JOBS=${JOBS:-10}
 mkdir -p "$OUT"
 
 # Rootless podman: container root is the calling user, so no --user mapping is needed.
-podman run --rm -v "$P:$P:Z" -w "$P" \
+podman run --rm --network=none -v "$P:$P:Z" -w "$P" \
   -e SDK="$SDK" -e TOOLCHAIN="$TOOLCHAIN" -e MESA="$MESA" -e PROBE="$PROBE" -e OUT="$OUT" -e JOBS="$JOBS" \
   masseffect-nx-build bash -euo pipefail -c '
     cmake -S "$PROBE" -B "$OUT" -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR="$SDK" \

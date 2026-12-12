@@ -22,7 +22,7 @@ CCACHE_ENV="-e CCACHE_DIR=$P/.ccache -e CCACHE_BASEDIR=$P -e CCACHE_NOHASHDIR=1 
 [ -z "${FM4_NO_CCACHE:-}" ] || { CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER= -DCMAKE_ASM_COMPILER_LAUNCHER="; CCACHE_ENV=; }
 
 # rexglue's RUNPATH points at the container path it was built under; give it its runtime library.
-podman run --rm $CCACHE_ENV -v "$P:$P:Z" -w "$P" -e LD_LIBRARY_PATH="$SDK/out/linux-amd64/Release" \
+podman run --rm --network=none $CCACHE_ENV -v "$P:$P:Z" -w "$P" -e LD_LIBRARY_PATH="$SDK/out/linux-amd64/Release" \
   -e FM4="$FM4" -e SDK="$SDK" -e TOOLCHAIN="$TOOLCHAIN" -e MESA="$MESA" -e CODEGEN="$CODEGEN" \
   -e OUT="$OUT" -e JOBS="$JOBS" -e CCACHE_ARGS="$CCACHE_ARGS" -e CXXFLAGS="${FM4_NX_CXXFLAGS:-}" -e EXTRA="${FM4_CMAKE_ARGS:-}" localhost/fm4-switch-build bash -euo pipefail -c '
     cmake -S "$FM4" -B "$OUT" -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR="$SDK" \

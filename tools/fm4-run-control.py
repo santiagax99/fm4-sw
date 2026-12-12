@@ -44,7 +44,12 @@ and presses again only when the screen proves the press was lost.  Steering (pre
 (--confirm-tries screenshots); a start screen that already is the target needs no press; when the target was seen and the
 screen then rests on something else (a late queued press) the opposite key is pressed once per overshot step, at most 3
 corrections; `expected` bounds the presses (expected + 2).  Every screenshot is logged with its diff to the target and to the
-start reference in <run-dir>/route-trace.log.  The main-menu tiles play a video: their steps compare the static top edge
+start reference in <run-dir>/route-trace.log.  UI hook: once game.log holds a `UI screen:` line, the route uses --verify-every 0.5 (default 3.5), --settle-menu 0.8 (3),
+--confirm-tries 1 (4), --title-gap 4 (15) and --title-delay 0 (60).  An option given on the command line and a step value
+from --route-file win.  A press step repeats a press that logged no new scene at all (dropped) after a short gap: 2 s with
+`scene`, else 3 s (title: --title-gap 4); once any new scene line appeared the full `gap` applies.  A steering press does not
+count as lost before 3 s.
+The main-menu tiles play a video: their steps compare the static top edge
 band of the tiles (0.06,0.405,0.94,0.43).
 A step succeeds ONLY when the screen that should follow shows in two consecutive screenshots; "the old screen is gone" never
 counts (a blink or fade would pass for it).  Built-in steps (refs: --maker M --car C --env E --track T; --expect-env/
@@ -112,6 +117,10 @@ UI = re.compile(r"UI screen: (\w+) \(scene \d+\)")  # the game logs each UI scen
 MARK = re.compile(r"Render scenario \S+ pushed: race MSAA, tiling 2")
 PRESS = 0.2  # duration of every scripted press
 PRESS_LEAD = 0.5  # screens route: a press is scheduled this far (at most --lead) ahead of "now"
+# option: (default, value once the game logs `UI screen:` lines); an option given on the command line is used as it is
+TIMING = {"verify_every": (3.5, 0.5), "settle_menu": (3.0, 0.8), "confirm_tries": (4, 1), "title_gap": (15.0, 4.0),
+          "title_delay": (60.0, 0.0)}
+BURST_GAP = 0.5  # hook mode steering: spacing of the presses sent at once (menus render at 7-10 fps)
 CAPTURE_POLL = 0.2  # seconds between looks for the screenshot file (the selftest makes it shorter)
 DEAD_BOX = (0.2, 0.2, 0.8, 0.8)  # region compared with the deadend-*.bmp references
 
@@ -457,7 +466,8 @@ def norm_steps(raw, o):
                       fallback_wait=float(r.get("fallback_wait", 0)), min_game_s=float(r.get("min_game_s", 0)),
                       count=int(r.get("count", 1)), count_gap=float(r.get("count_gap", 1.5)),
                       max_presses=int(r.get("max_presses", 3)), optional=list(r.get("optional", [])), guard=r.get("guard"),
-                      scene=r.get("scene"), after=float(r.get("after", 0)))
+                      scene=r.get("scene"), after=float(r.get("after", 0)),
+                      given=frozenset(r) if o.route_file else frozenset())  # built-in values are only defaults
         except (argparse.ArgumentTypeError, ValueError, TypeError, KeyError) as e:
             raise ValueError("step %s: bad value (%s)" % (name, e))
         for k in ("ref", "target_ref"):
@@ -665,11 +675,24 @@ class Ctl:
             for i, st in enumerate(s.o.steps, 1):
                 s.best, s.np, s.tseen = {}, 0, False
                 say("[ctl] screens step %d/%d: %s (%s)" % (i, len(s.o.steps), st["name"], st["action"]))
-                getattr(s, "st_" + st["action"])(st)
+                getattr(s, "st_" + st["action"])(s.hooked(st))
         except RouteFail as e:
             s.abort(4, str(e))
             return False
         return True
+
+    def hooked(s, st):
+        """The step with the timing of a game that logs UI screens (unchanged without such lines); see TIMING."""
+        o = s.o
+        if not s.scenes():
+            return st
+        vars(o).update(o.hook)
+        new = {"settle": o.settle_menu, "lost_after": 3.0}  # lost_after: steering, see st_press_until
+        if st["action"] == "press" and "gap" not in st["given"]:  # quick_gap: the press logged no new scene, see st_press
+            new["quick_gap"] = 2.0 if st["scene"] else o.title_gap if st["name"] == "title" else 3.0
+        if st["min_game_s"]:
+            new["min_game_s"] = o.title_delay
+        return dict(st, **{k: v for k, v in new.items() if k not in st["given"]})
 
     def hit(s, st, note=""):
         """Press st[key] (count times) PRESS_LEAD s from now, after our own earlier presses."""
@@ -785,30 +808,38 @@ class Ctl:
         ref, tgt, miss = st["ref"], st["target_ref"], s.absent(st)
         while s.now() < st["min_game_s"]:
             time.sleep(0.2)
+            st = s.hooked(st)  # the first UI screen line may arrive during this wait
         img = s.wait_for(st, ref, st["box"], st["timeout"]) if ref and "ref" not in miss else None
         if not ref or "ref" in miss or "target_ref" in miss:  # nothing to check against: press, wait, trust
             img = img if img is not None else s.look(st)  # a blind press still checks for a dead end first
             s.guard(st, img)
             s.hit(st)
             return s.nap(st["fallback_wait"])
+        before = len(s.scenes())
+        arrived = lambda: st["scene"] and s.scene_after(before, st["scene"])  # logged since the first press of this step
         for n in range(1, st["max_presses"] + 1):
             if img is not None and (n == 1 or s.near(st, img, ref, st["box"])):
                 s.guard(st, img)  # only on the screen the step started from, not on the screens that follow
+            if arrived():  # never press once the target scene was logged
+                return s.tr(st, "scene %s logged" % st["scene"])
             t0, mark = time.time(), len(s.scenes())
             s.hit(st, "(%d/%d)" % (n, st["max_presses"]))
             s.nap(st["settle"])
             end = t0 + s.sc(st["timeout"])
             while True:
                 img = s.look(st)
-                if st["scene"] and s.scene_after(mark, st["scene"]):
+                if arrived():
                     return s.tr(st, "scene %s logged" % st["scene"])
                 if img is not None:
                     hit = {"yes": True, "unconf": None}.get(s.settle_target(st, img), False)
                     if hit:
                         return
-                    if (hit is False and n < st["max_presses"] and time.time() >= t0 + s.sc(st["gap"])
+                    # UI hook and no new scene at all since the press: it was dropped, do not wait out the whole gap
+                    quiet = mark and len(s.scenes()) == mark
+                    gap = st.get("quick_gap", st["gap"]) if quiet else st["gap"]
+                    if (hit is False and n < st["max_presses"] and time.time() >= t0 + s.sc(gap)
                             and (st["repress_any"] or s.near(st, img, ref, st["box"]))):
-                        break  # the target is not shown a full gap after the press: it was lost (the last press waits out `timeout`)
+                        break  # the target is not shown a gap after the press: it was lost (the last press waits out `timeout`)
                 if time.time() > end:
                     s.fail(st, "%s not reached within %g s of the last press (%d presses)%s" % (
                         tgt, st["timeout"], n, "" if img is not None else ", no screenshot"), tgt)
@@ -843,7 +874,14 @@ class Ctl:
             s.guard(st, start)
         n = eff = corr = 0  # presses issued, presses assumed effective, corrections issued
         pend = prev = seen_n = None
-        lagged = False
+        lagged, sent = False, 0.0
+        if "lost_after" in st and ex and ex > 1 and ref_ok and s.near(st, start, st["ref"], box):
+            # hook mode with the cursor on the first entry: send the expected presses at once, wait for a steady screen,
+            # then the loop below verifies and adds single presses for any that were dropped (eff stays 0 for those)
+            s.hit(dict(st, count=ex, count_gap=BURST_GAP), "(burst)")
+            s.nap(BURST_GAP * (ex - 1) + st["settle"])
+            s.stable(st, tbox)
+            n = ex
         end = time.time() + s.sc(st["timeout"] + (mx + 3) * (2 * st["settle"] + (2 + o.confirm_tries) * o.verify_every))
         while True:
             if time.time() > end:
@@ -870,7 +908,7 @@ class Ctl:
                     s.fail(st, "overshot %s (%d corrections used)" % (tgt, corr), tgt)
                 k = min(max(1, n - seen_n), 3 - corr)
                 s.hit(dict(st, key=opp, count=k), "(correction %d/3: overshoot of %d)" % (corr + k, k))
-                corr, seen_n, s.tseen, pend, lagged = corr + k, None, False, cur, False
+                corr, seen_n, s.tseen, pend, lagged, sent = corr + k, None, False, cur, False, time.time()
                 s.nap(st["settle"])
                 continue
             if n >= mx or (ex is not None and eff >= ex + 2):
@@ -879,7 +917,7 @@ class Ctl:
             if pend is not None and not same_pend and not steady:
                 s.nap(o.verify_every)  # the screen moved but is not at rest yet (or this frame is a blink): look again
                 continue
-            if pend is not None and same_pend and not lagged:
+            if pend is not None and same_pend and (not lagged or time.time() < sent + s.sc(st.get("lost_after", 0))):
                 lagged = True  # nothing moved yet: the game may only be slow
                 s.nap(o.verify_every)
                 continue
@@ -889,6 +927,7 @@ class Ctl:
                 s.guard(st, img)
             n, eff, pend, lagged = n + 1, eff + 1, cur, False
             s.hit(st, "(%d/%d)" % (n, mx))
+            sent = time.time()
             s.nap(st["settle"])
 
     # ---- windows ----
@@ -1160,11 +1199,11 @@ def build_parser():
     a("--car-rights", type=int, default=1)
     a("--env-rights", type=int, default=0, help="0 = Bernese Alps")
     a("--track-rights", type=int, default=0)
-    a("--title-delay", type=float, default=60, help="the title ignores A before this game second")
+    a("--title-delay", type=float, help="the title ignores A before this game second")
     a("--title-presses", type=int, default=2, help="freeplay: A presses on the title screen, --title-gap apart. The game "
       "loses the FIRST press (observed 4 of 4 times), the second one opens the main menu; with 1 press the route "
       "is shifted by one screen. RISK: if the first press is NOT lost, a second press on the main menu enters Play Career")
-    a("--title-gap", type=float, default=15, help="seconds between title presses (scaled by --gap-scale)")
+    a("--title-gap", type=float, help="seconds between title presses (scaled by --gap-scale)")
     a("--title-retry", type=int, help=argparse.SUPPRESS)  # removed, accepted and ignored
     a("--title-retry-gap", type=float, help=argparse.SUPPRESS)
     a("--gap-scale", type=float, default=1.0)
@@ -1212,7 +1251,7 @@ def build_parser():
     a("--ribbon-min", type=float, default=0.05, help="red fraction of the ribbon box that counts as a ribbon")
     a("--verify-tol", type=float, help="freeplay checks only: override --pic-tol")
     a("--verify-timeout", type=float, default=90)
-    a("--verify-every", type=float, default=3.5, help="seconds between screenshots while waiting for a screen")
+    a("--verify-every", type=float, help="seconds between screenshots while waiting for a screen")
     a("--route-file", metavar="PATH", help="JSON step table for the screens route (keys: see above); implies --route screens")
     a("--check-refs", action="store_true", help="screens route: list which reference files exist/are missing, exit 0/2")
     a("--maker", default="cadillac", help="screens: manufacturer, reference maker-NAME")
@@ -1220,10 +1259,10 @@ def build_parser():
     a("--env", help="screens: environment, reference env-NAME (default catalunya; --expect-env is the same)")
     a("--track", default="gp", help="screens: track, reference track-NAME (if the file is missing the step just waits)")
     a("--title-tries", type=int, default=6, help="screens: A presses on the title screen, --title-gap s apart")
-    a("--confirm-tries", type=int, default=4, help="screens: screenshots (--verify-every apart) spent confirming a first match "
+    a("--confirm-tries", type=int, help="screens: screenshots (--verify-every apart) spent confirming a first match "
       "of the target before it counts as unconfirmed; nothing is pressed meanwhile")
     a("--car-gap", type=float, default=8.0, help="screens: seconds between the A presses of the car pick (beauty view, assists, environment select)")
-    a("--settle-menu", type=float, default=3.0, help="screens: seconds from a press to the next screenshot (menus lag)")
+    a("--settle-menu", type=float, help="screens: seconds from a press to the next screenshot (menus lag)")
     a("--step-timeout", type=float, default=60, help="screens: seconds for any single wait for a screen")
     a("--load-timeout", type=float, default=150, help="screens: seconds to wait for the pre-race screen")
     a("--title-tol", type=float, default=14.0, help="screens: tolerance of the (animated) title box")
@@ -1235,6 +1274,11 @@ def build_parser():
 def parse_args(argv):
     ap = build_parser()
     o = ap.parse_args(argv)
+    o.hook = {}  # the TIMING options not given on the command line, with their UI-hook values
+    for name, (default, hooked) in TIMING.items():
+        if getattr(o, name) is None:
+            setattr(o, name, default)
+            o.hook[name] = hooked
     if o.selftest:
         return o
     if not o.run_dir and not (o.check_refs and o.ref_dir):
@@ -1839,6 +1883,7 @@ SIM_CARS = ["cfirst", "cts", "c2", "c3", "c4", "c5", "c6", "c7"]
 SIM_ENVS = ["first", "e1", "catalunya", "e3", "e4", "e5", "e6", "e7"]
 SIM_MAIN = ["playcareer", "career2", "store", "freeplay", "multi", "exit"]
 SIM_SCALE = 0.02  # --gap-scale of the simulated runs; the game lags 1-2 s * SIM_SCALE
+SIM_SCENES = {"carc": "114_BEAUTY", "assists": "838_ASSISTS", "env": "122_F_TRK_LOCSELECT"}  # for _Sim(ui=True)
 
 
 _SIM_COLS = {}
@@ -1899,7 +1944,7 @@ class _Sim:
 
     def __init__(s, d, scale=SIM_SCALE, drop_every=0, start=("title",), maker_cap=11, deadend_at_maker=False,
                  ribbon=False, load_s=30, lose_first_title=True, animate_title=False, blink_every=0, flash_at=0, title_frozen=False,
-                 name_only=False, lose_first_car_a=False):
+                 name_only=False, lose_first_car_a=False, ui=False):
         s.d, s.scale, s.drop_every, s.maker_cap, s.deadend_at_maker, s.ribbon = d, scale, drop_every, maker_cap, deadend_at_maker, ribbon
         s.state, s.disp, s.queue, s.seen = start, [(0.0, start)], [], 0
         s.cnt = s.dropped = s.prerace_a = s.dead_presses = 0
@@ -1908,6 +1953,9 @@ class _Sim:
         s.animate_title, s.blink_every, s.flash_at, s.shots, s.title_wrong = animate_title, blink_every, flash_at, 0, 0
         s.title_frozen, s.name_only, s.car_a_lost = title_frozen, name_only, lose_first_car_a
         s.load_s = load_s * scale
+        s.ui = ui
+        if ui:
+            s.log(time.time(), "UI screen: SPLASH (scene 1)")
         s.epoch, s.stop = time.time(), threading.Event()
         s.th = threading.Thread(target=s.run, daemon=True)
         s.th.start()
@@ -1918,6 +1966,10 @@ class _Sim:
     def show(s, now, st, lag):
         s.disp.append((max(now + lag, s.disp[-1][0] + 0.001), st))
         s.state = st
+
+    def log(s, t, msg):
+        with open(os.path.join(s.d, "game.log"), "a") as f:
+            f.write("%s.%03d] [info] [core] [t1] %s\n" % (time.strftime("[%Y-%m-%d %H:%M:%S", time.gmtime(t)), int(t % 1 * 1000), msg))
 
     def trans(s, st, c, now):
         k = st[0]
@@ -1965,11 +2017,9 @@ class _Sim:
 
     def race(s, now):
         s.race_t = now - s.epoch
-        with open(os.path.join(s.d, "game.log"), "a") as f:
-            for i, msg in enumerate(("Autopilot: lap 1/1, pos 1/1, speed 100.0 km/h, lap time 0:01.000, stuck 0.0 s",
-                                     "Autopilot: lap 1 done in 0:25.000")):
-                t = now + i
-                f.write("%s.%03d] [info] [core] [t1] %s\n" % (time.strftime("[%Y-%m-%d %H:%M:%S", time.gmtime(t)), round((t % 1) * 1000), msg))
+        for i, msg in enumerate(("Autopilot: lap 1/1, pos 1/1, speed 100.0 km/h, lap time 0:01.000, stuck 0.0 s",
+                                 "Autopilot: lap 1 done in 0:25.000")):
+            s.log(now + i, msg)
 
     def press(s, c, now):
         s.cnt += 1
@@ -1987,6 +2037,8 @@ class _Sim:
             return
         new = s.trans(st, c, now)
         if new != st:
+            if s.ui and new[0] != st[0] and new[0] in SIM_SCENES:
+                s.log(now, "UI screen: %s (scene 2)" % SIM_SCENES[new[0]])
             s.show(now, new, random.uniform(1, 2) * s.scale)
 
     def run(s):
@@ -2132,6 +2184,24 @@ def _test_screens():
     cp = [st for st in screen_route(parse_args(["--run-dir", "/x", "--route", "screens", "--dry-run"])) if st["name"] == "car-pick"]
     rc, w, sim, d = _sim_run("carpick", ["--max-seconds", "1"], route=cp, start=("car", 11, 1), lose_first_car_a=True, lose_first_title=False)
     assert rc == 5 and sim.state == ("env", 0) and sim.picks == [("car", "cts")] and sim.cnt == 4, (rc, sim.state, sim.cnt)
+    shutil.rmtree(d)
+    # 1d. a game that logs UI screens, car-pick again, with and without `scene`: the dropped first A is repeated early (2 s / 3 s);
+    # the presses that only reach the beauty view and the assists screen (a scene line appeared) wait the full gap (8 s)
+    for scene in ({"scene": "122_F_TRK_LOCSELECT"}, {}):
+        route = [dict({"name": "car-pick", "action": "press", "ref": "car-cts", "target_ref": "env-first", "max_presses": 6,
+                       "repress_any": True}, **scene)]
+        rc, w, sim, d = _sim_run("uihook", ["--max-seconds", "1", "--gap-scale", "0.1"], route=route, start=("car", 11, 1), ui=True,
+                                 lose_first_car_a=True, lose_first_title=False)
+        t = [a for a, _, c in _lines(os.path.join(d, "input.txt")) if c == "A"]
+        assert rc == 5 and sim.state == ("env", 0) and sim.dropped == 1 and len(t) == 4, (rc, sim.state, sim.dropped, t)
+        assert t[1] - t[0] < 0.5 < min(t[2] - t[1], t[3] - t[2]), t  # seconds at gap scale 0.1
+        shutil.rmtree(d)
+    # 1e. the same game, steering on a slow menu (1-2 s): a late press is not taken for a lost one, no extra RIGHT
+    route = [{"name": "main-steer", "action": "press_until", "ref": "main-playcareer", "target_ref": "main-freeplay",
+              "box": list(EDGE_BOX), "key": "RIGHT", "max_presses": 6}]
+    rc, w, sim, d = _sim_run("uisteer", ["--max-seconds", "1", "--gap-scale", "0.1", "--lead", "0.05"], route=route, scale=0.1,
+                             start=("main", 0), ui=True, lose_first_title=False)
+    assert rc == 5 and sim.state == ("main", 3) and sim.cnt == 3, (rc, sim.state, sim.cnt)
     shutil.rmtree(d)
     # 2. the last steps without the track-gp and prerace references: press and wait instead; no drops
     tail = [st for st in screen_route(parse_args(["--run-dir", "/x", "--route", "screens", "--dry-run"])) if st["name"] in ("env-pick", "go-race", "load", "final")]

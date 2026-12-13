@@ -19,6 +19,11 @@ shift || true
 mkdir -p "$RUN/user"
 touch "$RUN/input.txt"
 cd "$RUN"
+free_gb=$(( $(df -Pk "$RUN" | awk 'NR==2{print $4}') / 1048576 ))
+if [ "$free_gb" -lt "${FM4_MIN_FREE_GB:-30}" ]; then
+  echo "fm4-linux-run: only $free_gb GB free on the disk of $RUN, need ${FM4_MIN_FREE_GB:-30} GB; delete old run folders first" >&2
+  exit 1
+fi
 # XVFB=0 runs on $DISPLAY (a real screen) with the system's Vulkan driver instead; LAVAPIPE=1
 # forces lavapipe there too. Under xvfb-run (the default) lavapipe is the only driver that presents.
 run=(timeout --signal=INT "$LIMIT")

@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 624b905..e7111b9 100644
+index 624b905..f654ca3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -34,6 +34,8 @@ set(FM4_HOST_SOURCES
@@ -58,11 +58,35 @@ index 624b905..e7111b9 100644
  
  endif() # NOT FM4_TESTS_ONLY
  
+@@ -166,6 +195,10 @@ fm4_static_recomp_add_generated_module(
+ fm4_static_recomp_add_generated_module(
+     fm4_static_recomp_XMediaFacade_default xmedia
+     "${FM4_STATIC_RECOMP_XMEDIA_GENERATED_SOURCES}")
++# The WMV hooks live in the module that calls them: on Linux it is a shared library that cannot
++# see the host executable's symbols. FFmpeg is the SDK's static libavcodec.
++target_sources(fm4_static_recomp_XMediaFacade_default PRIVATE src/wmv_native.cpp)
++target_link_libraries(fm4_static_recomp_XMediaFacade_default PRIVATE libavcodec libavutil)
+ 
+ endif()
+ 
 diff --git a/cmake/Fm4RexGlue.cmake b/cmake/Fm4RexGlue.cmake
-index 138bb90..2ff2113 100644
+index 138bb90..62fbb99 100644
 --- a/cmake/Fm4RexGlue.cmake
 +++ b/cmake/Fm4RexGlue.cmake
-@@ -191,8 +191,77 @@ function(fm4_static_recomp_attach_rexglue target_name)
+@@ -107,6 +107,12 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+ endif()
+ list(APPEND REXGLUE_RECOMP_OPTIONS
+     $<$<CXX_COMPILER_ID:Clang,AppleClang>:-gline-tables-only>)
++# The SDK's own rule (its CMakeLists.txt) does not reach these targets. Without it GCC fuses a
++# guest multiply and add into one FMA on aarch64, and the result drifts from the PPC.
++if(NOT MSVC)
++    list(APPEND REXGLUE_RECOMP_OPTIONS -fno-strict-aliasing
++        $<$<CXX_COMPILER_ID:GNU>:-ffp-contract=off>)
++endif()
+ 
+ set(_all_generated_sources
+     ${FM4_STATIC_RECOMP_GENERATED_SOURCES}
+@@ -191,8 +197,77 @@ function(fm4_static_recomp_attach_rexglue target_name)
          VERBATIM)
  endfunction()
  
@@ -140,6 +164,38 @@ index 138bb90..2ff2113 100644
      add_library(${target_name} SHARED ${generated_sources})
      target_include_directories(${target_name} PRIVATE "${_generated_dir}")
      target_link_libraries(${target_name} PRIVATE rex::runtime)
+diff --git a/config/rexglue/analysis/xmedia-facade.toml b/config/rexglue/analysis/xmedia-facade.toml
+index 4cf5681..c8418f1 100644
+--- a/config/rexglue/analysis/xmedia-facade.toml
++++ b/config/rexglue/analysis/xmedia-facade.toml
+@@ -26,3 +26,27 @@
+ 0x88244AC0 = { size = 0xC }
+ # Branch targets without PDATA, sized by tools/resolve_unresolved.py.
+ 0x88055B60 = { size = 0x10 }
++
++# FM4 Switch port (src/wmv_native.cpp): the intro videos' WMV3 frames are decoded by FFmpeg.
++# The facade's decode step (r3 = decoder wrapper; its +32 word is the stream struct).
++[[midasm_hook]]
++address = 0x88140540
++name = "Fm4WmvStep"
++context = true
++registers = ["r3"]
++
++# wmvdec's one-frame decode (D, payload, size, more-follows flag, u16* frame count).
++[[midasm_hook]]
++address = 0x88152C88
++name = "Fm4WmvDecodeFrame"
++context = true
++registers = ["r3", "r4", "r5", "r6", "r7"]
++return_on_true = true
++
++# wmvdec's GetOutput (handle, 1, Y, U, V, strideY, strideU, strideV).
++[[midasm_hook]]
++address = 0x881561B0
++name = "Fm4WmvGetOutput"
++context = true
++registers = ["r3", "r5", "r6", "r7", "r8", "r9", "r10"]
++return_on_true = true
 diff --git a/src/ai_physics.cpp b/src/ai_physics.cpp
 new file mode 100644
 index 0000000..6d8ba9f
@@ -3749,7 +3805,7 @@ index 0000000..46b9b43
 +  }
 +}
 diff --git a/src/game_hooks.cpp b/src/game_hooks.cpp
-index 396bbb5..84252d7 100644
+index 396bbb5..449ca49 100644
 --- a/src/game_hooks.cpp
 +++ b/src/game_hooks.cpp
 @@ -123,13 +123,45 @@ REXCVAR_DEFINE_STRING(fm4_physics_log, "", "Forza Motorsport 4",
@@ -3906,7 +3962,7 @@ index 396bbb5..84252d7 100644
  
  using fm4_guest::kControlOffsetTable;
  using fm4_guest::kScenarioManagerPointer;
-@@ -515,6 +586,12 @@ uint32_t ShadowMapSize() {
+@@ -515,6 +586,14 @@ uint32_t ShadowMapSize() {
  
  // The cube's faces render with 4x MSAA: above 512 their colour and depth no
  // longer fit the 10 MB of EDRAM.
@@ -3915,11 +3971,13 @@ index 396bbb5..84252d7 100644
 +std::atomic<uint32_t> g_min_frame_height{0};
 +// The menus' frame size when it is not 1280x720 (0: unchanged); Fm4MenuViewportScale needs it.
 +std::atomic<uint32_t> g_menu_frame_width{0}, g_menu_frame_height{0};
++// The races' frame size when it is not 1280x720 (0: unchanged), for the same hook.
++std::atomic<uint32_t> g_race_frame_width{0}, g_race_frame_height{0};
 +
  uint32_t ReflectionCubeSize() {
    return uint32_t(std::clamp(REXCVAR_GET(fm4_reflection_cube_size), 256, 512));
  }
-@@ -586,15 +663,23 @@ uint8_t* ScenarioControlValue(uint8_t* membase, uint32_t file, uint32_t id) {
+@@ -586,15 +665,23 @@ uint8_t* ScenarioControlValue(uint8_t* membase, uint32_t file, uint32_t id) {
  // Set while the game renders a car's garage thumbnail.
  std::atomic<bool> g_thumbnail_render{false};
  
@@ -3944,7 +4002,7 @@ index 396bbb5..84252d7 100644
    if (rex::ui::IsTemporalUpscalerActive()) {
      return 2u;
    }
-@@ -613,21 +698,48 @@ void ApplyScenarioFileTiling(uint8_t* membase, const ScenarioFile& file) {
+@@ -613,21 +700,48 @@ void ApplyScenarioFileTiling(uint8_t* membase, const ScenarioFile& file) {
    const std::optional<uint32_t> choice = TilingChoice(file.group);
    for (const uint32_t id : kTilingIds) {
      if (file.tiling[id]) {
@@ -3997,7 +4055,7 @@ index 396bbb5..84252d7 100644
    if (REXCVAR_GET(fm4_full_rate_mirror)) {
      groups[count++] = kFullRateMirror;
    }
-@@ -649,13 +761,59 @@ void ApplyRenderScenarioSettings() {
+@@ -649,13 +763,59 @@ void ApplyRenderScenarioSettings() {
    if (REXCVAR_GET(fm4_crowds_every_race)) {
      groups[count++] = kCrowdsEveryRace;
    }
@@ -4058,7 +4116,7 @@ index 396bbb5..84252d7 100644
    uint64_t mask = 0;
    for (size_t group = 0; group < count; ++group) {
      for (const ScenarioValue& value : groups[group]) {
-@@ -768,8 +926,11 @@ void Fm4MainLoopStep(PPCRegister& r30, PPCRegister& f31) {
+@@ -768,8 +928,11 @@ void Fm4MainLoopStep(PPCRegister& r30, PPCRegister& f31) {
    }
  }
  
@@ -4070,7 +4128,7 @@ index 396bbb5..84252d7 100644
    // A floor on the count, not a higher CarPhysicsUpdateHz: it follows the step a tick really took,
    // whatever FRAME RATE asks for. Set r28 means the hard-coded 239 Hz, which the mod's ini never reaches.
    if ((r28.u32 & 0xFF) == 0) {
-@@ -931,6 +1092,15 @@ void Fm4ReflectionCubeSetup(PPCRegister& r4) {
+@@ -931,6 +1094,15 @@ void Fm4ReflectionCubeSetup(PPCRegister& r4) {
    if (r4.u32 == 256 && size != 256) {
      r4.u64 = size;
    }
@@ -4086,7 +4144,7 @@ index 396bbb5..84252d7 100644
  }
  
  void Fm4ReflectionCubeMemory(PPCRegister& r3, PPCRegister& r26, PPCRegister& r30,
-@@ -983,6 +1153,131 @@ void Fm4ScenarioFileLoaded(PPCRegister& r1, PPCRegister& r31) {
+@@ -983,6 +1155,133 @@ void Fm4ScenarioFileLoaded(PPCRegister& r1, PPCRegister& r31) {
    g_scenario_files.push_back(file);
  }
  
@@ -4157,6 +4215,8 @@ index 396bbb5..84252d7 100644
 +  };
 +  if (race_size) {
 +    set_row(row, size, size.second);
++    g_race_frame_width.store(size.first, std::memory_order_relaxed);
++    g_race_frame_height.store(size.second, std::memory_order_relaxed);
 +    rex::cvar::SetFlagByName("resolve_frame_width", std::to_string(size.first));
 +    rex::cvar::SetFlagByName("resolve_frame_height", std::to_string(size.second));
 +    REXLOG_INFO("Render size {}x{}", size.first, size.second);
@@ -4218,7 +4278,7 @@ index 396bbb5..84252d7 100644
  void Fm4ScenarioPush(PPCRegister& r4) {
    FM4_HOOK_CENSUS();
    uint8_t* const membase = rex::system::kernel_state()->memory()->virtual_membase();
-@@ -991,6 +1286,16 @@ void Fm4ScenarioPush(PPCRegister& r4) {
+@@ -991,6 +1290,16 @@ void Fm4ScenarioPush(PPCRegister& r4) {
    for (const ScenarioFile& file : g_scenario_files) {
      if (file.address == address) {
        ApplyScenarioFileTiling(membase, file);
@@ -4235,7 +4295,7 @@ index 396bbb5..84252d7 100644
        if (file.tiling[kTilingScenario]) {
          REXLOG_INFO("Render scenario {:08X} pushed: {} MSAA, tiling {}{}", address,
                      file.group == TilingGroup::kRace ? "race" : "showroom",
-@@ -1000,6 +1305,8 @@ void Fm4ScenarioPush(PPCRegister& r4) {
+@@ -1000,6 +1309,8 @@ void Fm4ScenarioPush(PPCRegister& r4) {
        return;
      }
    }
@@ -4244,20 +4304,24 @@ index 396bbb5..84252d7 100644
  }
  
  // The clip rectangle (left, top, right, bottom at r1 + 0xE0) of a recorded
-@@ -1018,6 +1325,51 @@ void Fm4CommandBufferClipRect(PPCRegister& r1) {
+@@ -1018,6 +1329,57 @@ void Fm4CommandBufferClipRect(PPCRegister& r1) {
    StoreGuestWord(rect + 12, y + LoadGuestWord(viewport + 12));
  }
  
-+// UI-embedded 3D previews (the Upgrade Shop car preview) place their viewport in the UI's
-+// 1280x720 pixels, but with fm4_render_size / fm4_menu_render_size the menus' frame is smaller.
-+// The float SetViewport sub_822FE5E8 (f1 X, f2 Y, f3 width, f4 height) gets such rects scaled to
-+// the frame.
++// UI-embedded 3D views (the Upgrade Shop car preview, the race HUD's track map) place their
++// viewport in the UI's 1280x720 pixels, but with fm4_render_size / fm4_menu_render_size the frame
++// is smaller. The float SetViewport sub_822FE5E8 (f1 X, f2 Y, f3 width, f4 height) gets such
++// rects scaled to the frame; unscaled, the track map's rect hangs below the race frame and is
++// squashed.
 +void Fm4MenuViewportScale(PPCContext& ctx, uint8_t* /*base*/) {
 +  FM4_HOOK_CENSUS();
-+  const uint32_t fw = g_menu_frame_width.load(std::memory_order_relaxed);
-+  const uint32_t fh = g_menu_frame_height.load(std::memory_order_relaxed);
++  const bool race = fm4_static_recomp::InRaceSession();
++  const uint32_t fw =
++      (race ? g_race_frame_width : g_menu_frame_width).load(std::memory_order_relaxed);
++  const uint32_t fh =
++      (race ? g_race_frame_height : g_menu_frame_height).load(std::memory_order_relaxed);
 +  if (fw == 0 || (fw == 1280 && fh == 720)) return;
-+  if (fm4_static_recomp::InRaceSession() || g_thumbnail_render.load(std::memory_order_relaxed)) return;
++  if (g_thumbnail_render.load(std::memory_order_relaxed)) return;
 +  const double x = ctx.f1.f64, y = ctx.f2.f64, w = ctx.f3.f64, h = ctx.f4.f64;
 +  // Only rects placed in the panel (an origin) are the UI's: full-target viewports at 0,0 keep
 +  // their size (other targets, and 65535 for no limit). A rect read back and set again was
@@ -4265,7 +4329,9 @@ index 396bbb5..84252d7 100644
 +  thread_local double last[4] = {-1, -1, -1, -1};
 +  // The game reads the viewport back as integers, so compare within a pixel.
 +  const auto near = [](double a, double b) { return std::abs(a - b) < 1.0; };
-+  if ((x == 0 && y == 0) ||
++  // In races, rects on a target edge (the 512x256 one at 0,256) belong to other targets: only
++  // the track map's rect (65,498) is the HUD's.
++  if ((x == 0 && y == 0) || (race && (x == 0 || y == 0)) ||
 +      (near(x, last[0]) && near(y, last[1]) && near(w, last[2]) && near(h, last[3]))) {
 +    return;
 +  }
@@ -4279,24 +4345,24 @@ index 396bbb5..84252d7 100644
 +  last[2] = ctx.f3.f64;
 +  last[3] = ctx.f4.f64;
 +  static std::mutex mutex;
-+  static uint32_t seen[8][4];
++  static uint32_t seen[16][4];
 +  static size_t count = 0;
 +  std::lock_guard<std::mutex> lock(mutex);
-+  if (count >= 8) return;
++  if (count >= 16) return;
 +  const uint32_t r[4] = {uint32_t(ctx.f1.f64), uint32_t(ctx.f2.f64), uint32_t(ctx.f3.f64),
 +                         uint32_t(ctx.f4.f64)};
 +  for (size_t i = 0; i < count; ++i) {
 +    if (std::memcmp(seen[i], r, sizeof(r)) == 0) return;
 +  }
 +  std::memcpy(seen[count++], r, sizeof(r));
-+  REXLOG_INFO("Menu viewport scaled: {}x{} at {},{} -> {}x{} at {},{}", uint32_t(w), uint32_t(h),
-+              uint32_t(x), uint32_t(y), r[2], r[3], r[0], r[1]);
++  REXLOG_INFO("{} viewport scaled: {}x{} at {},{} -> {}x{} at {},{}", race ? "Race" : "Menu",
++              uint32_t(w), uint32_t(h), uint32_t(x), uint32_t(y), r[2], r[3], r[0], r[1]);
 +}
 +
  // The keys tabs name each pad button by what the first player's pad layout makes it do.
  void Fm4ControllerLayoutApplied(PPCRegister& r4, PPCRegister& r5, PPCRegister& r31) {
    FM4_HOOK_CENSUS();
-@@ -1207,6 +1559,18 @@ void Fm4RaceMenuSceneDestroyed(PPCRegister& r3) {
+@@ -1207,6 +1569,18 @@ void Fm4RaceMenuSceneDestroyed(PPCRegister& r3) {
    REXLOG_INFO("Race menu scene destroyed {:08X}", r3.u32);
  }
  
@@ -5643,6 +5709,276 @@ index 0000000..6583937
 +  Snapshot s = Take(r31.u32);
 +  s.saved38 = Byte(r3.u32 + 38);
 +  Note(3, s);
++}
+diff --git a/src/wmv_native.cpp b/src/wmv_native.cpp
+new file mode 100644
+index 0000000..f4dd7c2
+--- /dev/null
++++ b/src/wmv_native.cpp
+@@ -0,0 +1,264 @@
++// FM4 Switch port: native WMV3 frame decode for the intro videos. The recompiled Microsoft wmvdec
++// in XMediaFacade_default is too slow on the console, so its frame decode is replaced by FFmpeg's
++// wmv3 decoder (the SDK build). Notes: ops/wmv-native-decode-re.md. Guest addresses are those of
++// XMediaFacade_default (identical in every Disc 1 release); the hooks are declared in
++// config/rexglue/analysis/xmedia-facade.toml.
++//
++// - Fm4WmvStep (88140540, the facade's decode step) only records the facade's stream struct S
++//   (word at +32 of its argument) for the calls below on the same thread. S: +32 width, +36 height,
++//   +72 u64 timestamp, +84 codec private data pointer, +88 u16 its size.
++// - Fm4WmvDecodeFrame (88152C88, wmvdec's one-frame decode; r3 = D) feeds the payload to FFmpeg and
++//   keeps the decoded picture on the host; *nFrames (guest u16) says whether one is ready.
++// - Fm4WmvGetOutput (881561B0, wmvdec's GetOutput; r3 = handle, D = word at handle+736) copies the
++//   pending picture as I420 into the guest planes.
++// No threads are created: everything runs on the guest thread that calls.
++//
++// Unverified (needs a run with the intro): r6 = 1 is treated as "more segments follow" and the
++// bytes are joined on the host until a call with r6 = 0; the guest fields wmvdec sets after a
++// drain (D+15616, D+3464) are not written; with B-frames the picture of an earlier packet is
++// returned and its timestamp is written back to S+72 when FFmpeg reports one; a decode error drops
++// the frame (return 0, no picture) instead of failing the call.
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/ppc/context.h>
++
++extern "C" {
++#include "libavcodec/avcodec.h"
++#include "libavutil/mem.h"
++}
++
++REXCVAR_DEFINE_BOOL(fm4_native_wmv, true, "Forza Motorsport 4",
++                    "Decode the intro videos' WMV3 frames with FFmpeg instead of the recompiled "
++                    "guest decoder");
++
++namespace {
++
++uint32_t Load32(const uint8_t* base, uint32_t a) {
++  uint32_t v;
++  std::memcpy(&v, base + a, 4);
++  return __builtin_bswap32(v);
++}
++uint16_t Load16(const uint8_t* base, uint32_t a) {
++  uint16_t v;
++  std::memcpy(&v, base + a, 2);
++  return __builtin_bswap16(v);
++}
++uint64_t Load64(const uint8_t* base, uint32_t a) {
++  uint64_t v;
++  std::memcpy(&v, base + a, 8);
++  return __builtin_bswap64(v);
++}
++void Store16(uint8_t* base, uint32_t a, uint16_t v) {
++  v = __builtin_bswap16(v);
++  std::memcpy(base + a, &v, 2);
++}
++void Store64(uint8_t* base, uint32_t a, uint64_t v) {
++  v = __builtin_bswap64(v);
++  std::memcpy(base + a, &v, 8);
++}
++
++constexpr uint32_t kStreamWidth = 32, kStreamHeight = 36, kStreamPts = 72, kStreamExtra = 84,
++                   kStreamExtraSize = 88, kHandleD = 736;
++
++struct Decoder {
++  AVCodecContext* avctx = nullptr;
++  AVFrame* frame = nullptr;
++  AVPacket* packet = nullptr;
++  bool failed = false;   // could not open: the guest decodes
++  bool pending = false;  // `frame` holds a picture the guest has not fetched
++  bool drained = false;  // flush packet sent, waiting for the stream to restart
++  uint32_t width = 0, height = 0;
++  std::vector<uint8_t> extra;
++  std::vector<uint8_t> joined;  // segments of a frame (r6 = 1)
++  std::vector<uint8_t> padded;  // packet bytes plus FFmpeg's input padding
++  uint32_t errors = 0;
++};
++
++struct DecoderDeleter {
++  void operator()(Decoder* d) const {
++    avcodec_free_context(&d->avctx);
++    av_frame_free(&d->frame);
++    av_packet_free(&d->packet);
++    delete d;
++  }
++};
++using DecoderPtr = std::unique_ptr<Decoder, DecoderDeleter>;
++
++std::mutex g_mutex;
++std::unordered_map<uint32_t, DecoderPtr> g_decoders;  // key: guest D
++thread_local uint32_t t_stream = 0;                    // S of the decode step in progress
++
++void Open(Decoder& d, uint32_t key) {
++  const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_WMV3);
++  d.avctx = codec ? avcodec_alloc_context3(codec) : nullptr;
++  d.frame = av_frame_alloc();
++  d.packet = av_packet_alloc();
++  if (d.avctx && d.frame && d.packet) {
++    d.avctx->width = d.avctx->coded_width = int(d.width);
++    d.avctx->height = d.avctx->coded_height = int(d.height);
++    d.avctx->thread_count = 1;
++    d.avctx->extradata = static_cast<uint8_t*>(
++        av_mallocz(d.extra.size() + AV_INPUT_BUFFER_PADDING_SIZE));
++    if (d.avctx->extradata) {
++      std::memcpy(d.avctx->extradata, d.extra.data(), d.extra.size());
++      d.avctx->extradata_size = int(d.extra.size());
++      d.failed = avcodec_open2(d.avctx, codec, nullptr) < 0;
++    } else {
++      d.failed = true;
++    }
++  } else {
++    d.failed = true;
++  }
++  REXLOG_INFO("WMV native: stream at D {:08X}: codec wmv3 {}x{}, extradata {} bytes{}", key,
++              d.width, d.height, d.extra.size(), d.failed ? " (FFmpeg open failed, guest decodes)" : "");
++}
++
++// The decoder for guest state D, made or remade from the stream struct S when the stream differs.
++Decoder* Find(const uint8_t* base, uint32_t d_ptr, uint32_t s) {
++  const uint32_t width = Load32(base, s + kStreamWidth);
++  const uint32_t height = Load32(base, s + kStreamHeight);
++  const uint32_t extra_ptr = Load32(base, s + kStreamExtra);
++  const uint32_t extra_size = Load16(base, s + kStreamExtraSize);
++  std::vector<uint8_t> extra(base + extra_ptr, base + extra_ptr + (extra_ptr ? extra_size : 0));
++  std::lock_guard lock(g_mutex);
++  DecoderPtr& slot = g_decoders[d_ptr];
++  if (slot && (slot->width != width || slot->height != height || slot->extra != extra)) {
++    slot.reset();
++  }
++  if (!slot) {
++    slot.reset(new Decoder());
++    slot->width = width;
++    slot->height = height;
++    slot->extra = std::move(extra);
++    Open(*slot, d_ptr);
++  }
++  return slot.get();
++}
++
++void Warn(Decoder& d, const char* what, int err) {
++  if (d.errors++ < 8 || (d.errors & 0xFF) == 0) {
++    REXLOG_WARN("WMV native: {} failed ({}), {} errors so far", what, err, d.errors);
++  }
++}
++
++}  // namespace
++
++// Records the stream struct of the facade's decode step (W = r3, S = word at W+32).
++void Fm4WmvStep(PPCContext& ctx, uint8_t* base, PPCRegister& r3) {
++  t_stream = REXCVAR_GET(fm4_native_wmv) ? Load32(base, r3.u32 + 32) : 0;
++}
++
++// Entry of the one-frame decode: r3 = D, r4 = payload, r5 = size, r6 = 1 when more of the frame
++// follows, r7 = guest u16 frame count. True: done, r3 = the return code (0 ok).
++bool Fm4WmvDecodeFrame(PPCContext& ctx, uint8_t* base, PPCRegister& r3, PPCRegister& r4,
++                       PPCRegister& r5, PPCRegister& r6, PPCRegister& r7) {
++  if (!t_stream || !REXCVAR_GET(fm4_native_wmv)) {
++    return false;
++  }
++  Decoder* d = Find(base, r3.u32, t_stream);
++  if (d->failed) {
++    return false;
++  }
++  const uint32_t n_frames = r7.u32;
++  const uint32_t size = r5.u32;
++  Store16(base, n_frames, 0);
++  r3.s64 = 0;
++  if (d->pending) {
++    av_frame_unref(d->frame);
++    d->pending = false;
++  }
++  AVPacket* packet = d->packet;
++  if (size == 0 && r6.u32 == 0) {  // drain: flush FFmpeg once, then fetch what it still holds
++    if (!d->drained) {
++      avcodec_send_packet(d->avctx, nullptr);
++      d->drained = true;
++    }
++  } else {
++    d->drained = false;
++    d->joined.insert(d->joined.end(), base + r4.u32, base + r4.u32 + size);
++    if (r6.u32 != 0) {
++      return true;  // more of this frame follows
++    }
++    d->padded.assign(d->joined.begin(), d->joined.end());
++    d->joined.clear();
++    d->padded.resize(d->padded.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
++    packet->data = d->padded.data();
++    packet->size = int(d->padded.size() - AV_INPUT_BUFFER_PADDING_SIZE);
++    packet->pts = int64_t(Load64(base, t_stream + kStreamPts));
++    const int err = avcodec_send_packet(d->avctx, packet);
++    packet->data = nullptr;
++    packet->size = 0;
++    if (err < 0) {
++      Warn(*d, "send_packet", err);
++      return true;
++    }
++  }
++  const int err = avcodec_receive_frame(d->avctx, d->frame);
++  if (err == 0) {
++    d->pending = true;
++    Store16(base, n_frames, 1);
++    if (d->frame->pts != AV_NOPTS_VALUE) {
++      Store64(base, t_stream + kStreamPts, uint64_t(d->frame->pts));
++    }
++  } else if (err == AVERROR_EOF) {
++    avcodec_flush_buffers(d->avctx);  // the stream may restart on the same decoder
++  } else if (err != AVERROR(EAGAIN)) {
++    Warn(*d, "receive_frame", err);
++  }
++  return true;
++}
++
++// Entry of wmvdec's GetOutput: r3 = handle, r5/r6/r7 = guest Y/U/V planes, r8/r9/r10 = strides.
++// True: done, r3 = 0 (picture copied) or 2 (nothing pending).
++bool Fm4WmvGetOutput(PPCContext& ctx, uint8_t* base, PPCRegister& r3, PPCRegister& r5,
++                     PPCRegister& r6, PPCRegister& r7, PPCRegister& r8, PPCRegister& r9,
++                     PPCRegister& r10) {
++  if (!REXCVAR_GET(fm4_native_wmv)) {
++    return false;
++  }
++  const uint32_t d_ptr = Load32(base, r3.u32 + kHandleD);
++  Decoder* d;
++  {
++    std::lock_guard lock(g_mutex);
++    const auto it = g_decoders.find(d_ptr);
++    if (it == g_decoders.end() || it->second->failed) {
++      return false;
++    }
++    d = it->second.get();
++  }
++  if (!d->pending) {
++    r3.s64 = 2;
++    return true;
++  }
++  const AVFrame* f = d->frame;
++  if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) {
++    Warn(*d, "pixel format", f->format);
++    d->pending = false;
++    av_frame_unref(d->frame);
++    r3.s64 = 2;
++    return true;
++  }
++  const uint32_t w = std::min<uint32_t>(d->width, f->width), h = std::min<uint32_t>(d->height, f->height);
++  const uint32_t cw = (w + 1) / 2, ch = (h + 1) / 2;
++  const uint32_t guest[3] = {r5.u32, r6.u32, r7.u32};
++  const uint32_t stride[3] = {r8.u32 ? r8.u32 : w, r9.u32 ? r9.u32 : cw, r10.u32 ? r10.u32 : cw};
++  const uint32_t width[3] = {w, cw, cw}, rows[3] = {h, ch, ch};
++  for (int p = 0; p < 3; ++p) {
++    for (uint32_t y = 0; y < rows[p]; ++y) {
++      std::memcpy(base + guest[p] + y * stride[p], f->data[p] + y * f->linesize[p], width[p]);
++    }
++  }
++  d->pending = false;
++  av_frame_unref(d->frame);
++  r3.s64 = 0;
++  return true;
 +}
 diff --git a/src/xmem_lzx.cpp b/src/xmem_lzx.cpp
 new file mode 100644

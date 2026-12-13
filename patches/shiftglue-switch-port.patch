@@ -10602,7 +10602,7 @@ index d0dce00..2098c19 100644
        host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
    if (!file_handle) {
 diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
-index 4c57a18..cb33709 100644
+index 4c57a18..6033070 100644
 --- a/src/filesystem/devices/host_path_file.cpp
 +++ b/src/filesystem/devices/host_path_file.cpp
 @@ -12,6 +12,8 @@
@@ -10642,7 +10642,7 @@ index 4c57a18..cb33709 100644
      return X_STATUS_SUCCESS;
    } else {
      return X_STATUS_END_OF_FILE;
-@@ -44,6 +65,9 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
+@@ -44,7 +65,13 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
      return X_STATUS_ACCESS_DENIED;
    }
  
@@ -10650,9 +10650,13 @@ index 4c57a18..cb33709 100644
 +    return X_STATUS_FILE_IS_A_DIRECTORY;
 +  }
    if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
++    // Read-only opens clamp to the entry's size: a file rewritten after its truncate kept size 0
++    // and read back empty until a restart (FM4's car thumbnail after a repaint).
++    entry()->update();
      return X_STATUS_SUCCESS;
    } else {
-@@ -56,6 +80,9 @@ X_STATUS HostPathFile::SetLength(size_t length) {
+     return X_STATUS_END_OF_FILE;
+@@ -56,6 +83,9 @@ X_STATUS HostPathFile::SetLength(size_t length) {
      return X_STATUS_ACCESS_DENIED;
    }
  
@@ -131432,14 +131436,62 @@ index ebccf09..5a61a7d 100644
        ++gpu_frames_;
        if (slow_frame_log_) LogSlowGpuFrame(slot.frame, frame_ticks);
 diff --git a/src/graphics/vulkan/fm4_native_executor.cpp b/src/graphics/vulkan/fm4_native_executor.cpp
-index c3ce06f..4797563 100644
+index c3ce06f..1eff843 100644
 --- a/src/graphics/vulkan/fm4_native_executor.cpp
 +++ b/src/graphics/vulkan/fm4_native_executor.cpp
-@@ -489,7 +489,11 @@ void Fh1NativeExecutor::DumpResolveOnRequest(uint32_t address, uint32_t length)
+@@ -94,6 +94,9 @@ REXCVAR_DEFINE_BOOL(fh1_resolve_dump_hold, false, "GPU",
+                     "fh1_readback_all_resolves_hold is set (FM4: a car thumbnail, from its render "
+                     "until it is saved), at scale also their scaled bytes, and log each dump's "
+                     "destination format, pitch and rectangle (Vulkan)");
++REXCVAR_DEFINE_INT32(fh1_resolve_dump_max_mb, 2048, "GPU",
++                     "Diagnostics: stop the fh1_resolve_dump_dir dumps once they wrote this many MB "
++                     "in this session (0: no limit) (Vulkan)");
+ 
+ namespace rex::graphics::vulkan {
+ 
+@@ -467,8 +470,36 @@ void Fh1NativeExecutor::MaterializeResolveClears(CopyPlan& plan) {
+ 
+ void Fh1NativeExecutor::DumpResolveOnRequest(uint32_t address, uint32_t length) {
+   if (REXCVAR_GET(fh1_resolve_dump_dir).empty()) return;
++  // Hard limits: a dump of every resolve of every frame once filled a disk.
++  static bool dumps_stopped = false;
++  static uint64_t dumped_bytes = 0;
++  static uint64_t free_checked_frame = UINT64_MAX;
++  if (dumps_stopped) return;
++  const uint64_t max_bytes = uint64_t(std::max<int32_t>(REXCVAR_GET(fh1_resolve_dump_max_mb), 0))
++                             << 20;
++  const char* stop_reason = nullptr;
++  if (max_bytes && dumped_bytes >= max_bytes) {
++    stop_reason = "fh1_resolve_dump_max_mb reached";
++  } else if (free_checked_frame != frame_) {
++    free_checked_frame = frame_;
++    std::error_code space_error;
++    const auto space =
++        std::filesystem::space(std::filesystem::path(REXCVAR_GET(fh1_resolve_dump_dir)), space_error);
++    if (!space_error && space.available < (uint64_t(20) << 30)) {
++      stop_reason = "less than 20 GB free in the dump directory";
++    }
++  }
++  if (stop_reason) {
++    dumps_stopped = true;
++    REXGPU_WARN("FH1 resolve dumps stopped: {} (wrote {} MB, limit {} MB)", stop_reason,
++                dumped_bytes >> 20, max_bytes >> 20);
++    return;
++  }
++  // A dump also writes the scaled bytes, about scale^2 times the guest length.
++  const uint64_t dump_cost = uint64_t(length) * (scale_ > 1 ? 1 + uint64_t(scale_) * scale_ : 1);
+   if (REXCVAR_GET(fh1_resolve_dump_hold)) {
+     if (!REXCVAR_GET(fh1_readback_all_resolves_hold)) return;
++    dumped_bytes += dump_cost;
+     const std::string name = DumpResolveOutput(address, length);
+     REXGPU_INFO("FH1 resolve dump {} frame {}: {}", name, frame_, resolve_dump_note_);
+     if (scale_ > 1) DumpScaledResolveRange(address, length, "scaled_" + name);
+@@ -489,7 +520,12 @@ void Fh1NativeExecutor::DumpResolveOnRequest(uint32_t address, uint32_t length)
    }
    if (!dump_frame || frame_ == uint64_t(dump_frame) ||
        (dump_frame < 0 && frame_ == dump_trigger_frame_)) {
 -    DumpResolveOutput(address, length);
++    dumped_bytes += dump_cost;
 +    const std::string name = DumpResolveOutput(address, length);
 +    // The note (format, pitch, rectangle) is what makes the raw bytes readable afterwards.
 +    if (dump_frame) {
@@ -140833,7 +140885,7 @@ index 0000000..06e7ecd
 +  REQUIRE(Run(held, 10000, 4, 33, true) == Run(held, 10000, 4, 33, false));
 +}
 diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
-index 467909f..7e4c1a8 100644
+index 467909f..ee14ad9 100644
 --- a/thirdparty/CMakeLists.txt
 +++ b/thirdparty/CMakeLists.txt
 @@ -43,6 +43,11 @@ set(REQUIRED_SUBMODULES
@@ -140888,3 +140940,105 @@ index 467909f..7e4c1a8 100644
      # Create alias for older glslang versions that don't provide it
      if(NOT TARGET glslang::SPIRV)
          add_library(glslang::SPIRV ALIAS SPIRV)
+@@ -666,6 +685,48 @@ add_library(libavcodec STATIC
+     ${FFMPEG_DIR}/libavcodec/fft_float.c
+     ${FFMPEG_DIR}/libavcodec/fft_fixed_32.c
+     ${FFMPEG_DIR}/libavcodec/fft_init_table.c
++    # WMV3 (VC-1 simple/main) video decoder and its dependencies (FFmpeg 4.4 libavcodec/Makefile)
++    ${FFMPEG_DIR}/libavcodec/blockdsp.c
++    ${FFMPEG_DIR}/libavcodec/h263dsp.c
++    ${FFMPEG_DIR}/libavcodec/h264chroma.c
++    ${FFMPEG_DIR}/libavcodec/h264qpel.c
++    ${FFMPEG_DIR}/libavcodec/hpeldsp.c
++    ${FFMPEG_DIR}/libavcodec/me_cmp.c
++    ${FFMPEG_DIR}/libavcodec/pixblockdsp.c
++    ${FFMPEG_DIR}/libavcodec/qpeldsp.c
++    ${FFMPEG_DIR}/libavcodec/videodsp.c
++    ${FFMPEG_DIR}/libavcodec/vc1dsp.c
++    ${FFMPEG_DIR}/libavcodec/wmv2dsp.c
++    ${FFMPEG_DIR}/libavcodec/error_resilience.c
++    ${FFMPEG_DIR}/libavcodec/mpeg_er.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideo.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideodsp.c
++    ${FFMPEG_DIR}/libavcodec/rl.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideo_motion.c
++    ${FFMPEG_DIR}/libavcodec/mpegutils.c
++    ${FFMPEG_DIR}/libavcodec/mpegvideodata.c
++    ${FFMPEG_DIR}/libavcodec/mpegpicture.c
++    ${FFMPEG_DIR}/libavcodec/intrax8.c
++    ${FFMPEG_DIR}/libavcodec/intrax8dsp.c
++    ${FFMPEG_DIR}/libavcodec/msmpeg4data.c
++    ${FFMPEG_DIR}/libavcodec/vc1dec.c
++    ${FFMPEG_DIR}/libavcodec/vc1_block.c
++    ${FFMPEG_DIR}/libavcodec/vc1_loopfilter.c
++    ${FFMPEG_DIR}/libavcodec/vc1_mc.c
++    ${FFMPEG_DIR}/libavcodec/vc1_pred.c
++    ${FFMPEG_DIR}/libavcodec/vc1.c
++    ${FFMPEG_DIR}/libavcodec/vc1data.c
++    ${FFMPEG_DIR}/libavcodec/msmpeg4dec.c
++    ${FFMPEG_DIR}/libavcodec/msmpeg4.c
++    ${FFMPEG_DIR}/libavcodec/wmv2data.c
++    ${FFMPEG_DIR}/libavcodec/h263dec.c
++    ${FFMPEG_DIR}/libavcodec/h263.c
++    ${FFMPEG_DIR}/libavcodec/ituh263dec.c
++    ${FFMPEG_DIR}/libavcodec/mpeg4video.c
++    ${FFMPEG_DIR}/libavcodec/mpeg4videodec.c
++    ${FFMPEG_DIR}/libavcodec/h263data.c
++    ${FFMPEG_DIR}/libavcodec/startcode.c
++    ${FFMPEG_DIR}/libavcodec/h263_parser.c
+ )
+ 
+ # Windows-specific source
+@@ -685,6 +746,19 @@ if(IS_X86_64)
+         ${FFMPEG_DIR}/libavcodec/x86/fdct.c
+         ${FFMPEG_DIR}/libavcodec/x86/mpegaudiodsp.c
+         ${FFMPEG_DIR}/libavcodec/x86/dct_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/blockdsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h263dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h264chroma_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/h264_qpel.c
++        ${FFMPEG_DIR}/libavcodec/x86/hpeldsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/mpegvideo.c
++        ${FFMPEG_DIR}/libavcodec/x86/mpegvideodsp.c
++        ${FFMPEG_DIR}/libavcodec/x86/pixblockdsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/qpeldsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/videodsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vc1dsp_init.c
++        ${FFMPEG_DIR}/libavcodec/x86/vc1dsp_mmx.c
++        ${FFMPEG_DIR}/libavcodec/x86/me_cmp_init.c
+     )
+ endif()
+ 
+@@ -699,6 +773,18 @@ if(IS_ARM64)
+         ${FFMPEG_DIR}/libavcodec/aarch64/neon.S
+         ${FFMPEG_DIR}/libavcodec/aarch64/mpegaudiodsp_init.c
+         ${FFMPEG_DIR}/libavcodec/aarch64/mpegaudiodsp_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264chroma_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264cmc_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264qpel_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/h264qpel_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/hpeldsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/hpeldsp_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/pixblockdsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/pixblockdsp_neon.S
++        ${FFMPEG_DIR}/libavcodec/aarch64/videodsp_init.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/idctdsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/aarch64/vc1dsp_init_aarch64.c
++        ${FFMPEG_DIR}/libavcodec/neon/mpegvideo.c
+     )
+     target_compile_definitions(libavcodec PRIVATE
+         HAVE_NEON=1
+diff --git a/thirdparty/ffmpeg-overlay/codec_list.c b/thirdparty/ffmpeg-overlay/codec_list.c
+index 8f32113..2772c24 100644
+--- a/thirdparty/ffmpeg-overlay/codec_list.c
++++ b/thirdparty/ffmpeg-overlay/codec_list.c
+@@ -11,6 +11,9 @@ static const AVCodec* const codec_list[] = {
+ #if CONFIG_WMAV2_DECODER
+     &ff_wmav2_decoder,
+ #endif
++#if CONFIG_WMV3_DECODER
++    &ff_wmv3_decoder,
++#endif
+ #if CONFIG_XMAFRAMES_DECODER
+     &ff_xmaframes_decoder,
+ #endif

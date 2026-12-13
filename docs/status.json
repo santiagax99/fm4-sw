@@ -20,12 +20,12 @@
     "shiftglue-sdk": {
       "base": "d16189f",
       "patched_with": "patches/shiftglue-switch-port.patch",
-      "port_head": "43bbfaa"
+      "port_head": "d538103"
     },
     "fm4-static-recomp": {
       "base": "160ef51",
       "patched_with": "patches/fm4-static-recomp-switch.patch",
-      "port_head": "4581390"
+      "port_head": "26d33c3"
     },
     "masseffect-nx": {
       "base": "650e14e"

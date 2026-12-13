@@ -3,6 +3,30 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
+## 0.1.3 - 2026-12-13
+
+Fourth source-only release. It ships no binaries, no game data and no generated game code.
+
+- Videos: the intro and welcome videos decode their WMV3 frames with the SDK's FFmpeg (new `src/wmv_native.cpp`,
+  cvar `fm4_native_wmv`, on by default). On the console, the welcome video plays in sync with the sound. Before,
+  it ran 10 to 25 seconds behind. The SDK builds the WMV3 decoder. Its FFmpeg config edits are in
+  `patches/shiftglue-sdk-ffmpeg-wmv3-config.patch`.
+- Car thumbnails: the VFS refreshes a host file's size after each write. A thumbnail that came back empty after
+  a repaint stays visible until the next restart.
+- Race HUD track map: `Fm4MenuViewportScale` also runs in races. Below 1280x720 the map scales to the frame, so it
+  matches the 1280x720 picture at 960x540. Checked on Linux. Not checked on the console yet.
+- Generated guest code compiles with `-fno-strict-aliasing` and, under GCC, `-ffp-contract=off`. GCC no longer
+  fuses a guest multiply and add into one FMA. The Switch ELF has 13502 fused multiply-add instructions, down from
+  13642. Not run on the console yet.
+- Resolve dumps have a cap. `fh1_resolve_dump_max_mb` (default 2048) stops them. They also stop when the dump
+  directory has less than 20 GB free.
+- `tools/fm4-linux-run.sh` refuses to start below `FM4_MIN_FREE_GB` (default 30) GB of free disk.
+- The server sync no longer copies `.local/generated/`. The grid viewer in `tools/fm4-linux-view.py` shows gamepad
+  buttons under each display.
+- Patches regenerated: shiftglue-sdk `d538103` (base `d16189f`), fm4-static-recomp `26d33c3` (base `160ef51`).
+
+Known gaps: a hang in the replay, overlapping cars in the carousel, and digital throttle and brake input.
+
 ## 0.1.2 - 2026-12-13
 
 Third source-only release. It ships no binaries, no game data and no generated game code.

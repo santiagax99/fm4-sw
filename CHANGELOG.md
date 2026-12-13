@@ -3,7 +3,9 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
-## Unreleased
+## 0.1.2 - 2026-12-13
+
+Third source-only release. It ships no binaries, no game data and no generated game code.
 
 - Switch memory. Guest threads get a 2 MiB host stack on the Switch. Other platforms keep 16 MiB. The new
   cvar `guest_thread_host_stack_kb` sets the size. On the console, the thread stack heap fell from 525 MB to
@@ -15,7 +17,13 @@ Releases come first. The daily log follows. Details and per-run numbers are in
   most 4 free command tapes, each at most 8 MiB.
 - On the console, the race heap settles near 1950 MB, down from about 2450 MB. It stays flat for 17 minutes.
 - The Switch profiler counts queue submissions again (counter 7).
-- Patches regenerated: shiftglue-sdk `43bbfaa` (base `d16189f`).
+- Run control: when the game log has "UI screen:" lines, the controller uses shorter menu timings. It presses A
+  again early if the game drops it. Two runs reached the race in 130 s and 141 s, against 223 s before.
+- The build scripts run their containers with `--network=none`. The builds need no network. The default podman
+  network failed with `pasta failed`.
+- Patches regenerated: shiftglue-sdk `43bbfaa` (base `d16189f`). fm4-static-recomp stays at `4581390`.
+
+Known gaps: a hang in the replay, overlapping cars in the carousel, and digital throttle and brake input.
 
 ## 0.1.1 - 2026-12-11
 

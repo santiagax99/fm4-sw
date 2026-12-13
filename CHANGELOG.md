@@ -3,6 +3,14 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
+## Unreleased
+
+- VFS: a host file's size grows with each write. On Switch, `stat()` gives no fresh size for a file open for
+  writing, so the car thumbnail stayed empty after a repaint. The new `HostPathEntry::ExtendSize` fixes it. On the
+  console, the MY CARS tile shows after a repaint.
+- Correction to 0.1.3: the car thumbnail fix worked on Linux only. On the console it needs this change.
+- Patches regenerated: shiftglue-sdk `8d9615a` (base `d16189f`).
+
 ## 0.1.3 - 2026-12-13
 
 Fourth source-only release. It ships no binaries, no game data and no generated game code.

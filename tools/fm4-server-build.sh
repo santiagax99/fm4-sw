@@ -16,10 +16,11 @@ JOBS=${JOBS:-10}
 # shortcut: build outputs (out/) inside the source trees are skipped, so the server keeps its own
 # host codegen binary (shiftglue-sdk/out/linux-amd64); rebuild that there by hand if the codegen changes.
 # The generated recomp code stays the server's own: the server's codegen reruns when the analysis TOML
-# changes, and syncing the laptop's (possibly stale) copy over it once dropped new hooks from a build.
+# changes, and syncing the laptop's (possibly stale) copy over it dropped new hooks from builds
+# (default once, then the XMediaFacade WMV hooks): none of .local/generated/ is synced.
 for tree in upstream/shiftglue-sdk upstream/fm4-static-recomp tools; do
   rsync -a --delete --exclude out/ --exclude .git/ --exclude docs/ \
-    --exclude /.local/generated/rev1/default/ --exclude /.local/generated/rev1/default.before-regs/ \
+    --exclude /.local/generated/ \
     "$L/$tree/" "$SERVER:$R/$tree/"
 done
 

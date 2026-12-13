@@ -85,7 +85,8 @@ GRID = """<!doctype html><meta charset="utf-8"><title>FM4 displays</title>
 @media (max-width:900px){#g{grid-template-columns:1fr}}
 .c{margin:2px 0}
 img{width:100%;aspect-ratio:16/9;object-fit:contain;background:#222;border:1px solid #444;display:block}
-img.down{visibility:hidden}</style>
+img.down{visibility:hidden}
+button{font-size:13px;margin:3px 1px;padding:5px 9px}</style>
 <div id="sv"></div><div id="g"></div>
 <script>
 const sig = {}, still = {}, sv = document.getElementById("sv"), D = DISPLAYS, drop = {}, caps = {}, down = {}, info = {}, imgs = {}, restart = {};
@@ -94,7 +95,12 @@ function show(d) { if (imgs[d]) imgs[d].style.opacity = /: idle$/.test(info[d] |
   const b = document.createElement("b"); b.textContent = m[2]; caps[d].replaceChildren(m[1], b, m[3]); }
 function add(d) {
   const t = document.createElement("div"), c = document.createElement("div"), i = document.createElement("img");
-  c.className = "c"; t.append(c, i); document.getElementById("g").append(t);
+  const bs = document.createElement("div"), st = document.createElement("span"); st.className = "c";
+  for (const k of CONTROLS) { const b = document.createElement("button"); b.textContent = k;
+    b.onclick = () => fetch("/press?d=" + encodeURIComponent(d) + "&c=" + k).then(r => r.text()).then(x => st.textContent = x);
+    bs.append(b); }
+  bs.append(st);
+  c.className = "c"; t.append(c, i, bs); document.getElementById("g").append(t);
   caps[d] = c; imgs[d] = i; show(d);
   let live = true, polling = false, dead = false;  // live: <img> shows /stream; otherwise PNG polling until the 10 s retry
   const q = () => encodeURIComponent(d), stream = () => { if (dead) return; live = true; i.src = "/stream?d=" + q() + "&t=" + Date.now(); };
@@ -240,6 +246,28 @@ def display_status():
             "server": server_line()}
 
 
+def press_on_display(display, control):
+    """Appends a press to the input script of the game drawing on `display` (its own run dir)."""
+    if control not in CONTROLS:
+        return "unknown control"
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                if f.read().strip() != "fm4_static_reco":
+                    continue
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = dict(e.decode(errors="replace").split("=", 1) for e in f.read().split(b"\0") if b"=" in e)
+            if env.get("DISPLAY") != display or not env.get("FM4_STATIC_RECOMP_INPUT_SCRIPT"):
+                continue
+            line = f"{proc_seconds(pid) + 0.5:.2f} 0.20 {control}\n"
+            with open(env["FM4_STATIC_RECOMP_INPUT_SCRIPT"], "a") as f:
+                f.write(line)
+            return f"sent: {line}"
+        except (PermissionError, FileNotFoundError):
+            pass
+    return "no game on " + display
+
+
 def frame_png():
     xvfb = os.path.join(RUN, "Xvfb_screen0")
     if not os.path.exists(xvfb) and os.environ.get("DISPLAY"):
@@ -339,10 +367,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(display_frame(display), "image/png")
                 elif url.path == "/stream" and display in shown:
                     self.stream(display, parse_qs(url.query))
+                elif url.path == "/press" and display in shown:
+                    self.reply(press_on_display(display, parse_qs(url.query).get("c", [""])[0]).encode(),
+                               "text/plain")
                 elif url.path == "/status":
                     self.reply(json.dumps(display_status()).encode(), "application/json")
                 elif url.path == "/":
-                    self.reply(GRID.replace("DISPLAYS", json.dumps(shown)).encode(),
+                    self.reply(GRID.replace("DISPLAYS", json.dumps(shown)).replace("CONTROLS", json.dumps(CONTROLS)).encode(),
                                "text/html; charset=utf-8")
                 else:
                     self.send_error(404)

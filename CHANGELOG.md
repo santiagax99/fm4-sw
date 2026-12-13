@@ -3,6 +3,20 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
+## Unreleased
+
+- Switch memory. Guest threads get a 2 MiB host stack on the Switch. Other platforms keep 16 MiB. The new
+  cvar `guest_thread_host_stack_kb` sets the size. On the console, the thread stack heap fell from 525 MB to
+  167 MB.
+- The port bounds the Vulkan command pools. NVK keeps every command chunk of a pool across resets. The new cvars
+  `vulkan_command_pools_idle_max` (default 4) and `vulkan_command_pool_recycle_interval` (default 256) destroy
+  surplus and old pools.
+- At most 16 submissions wait on the GPU at once (new cvar `vulkan_submissions_in_flight_max`). The port keeps at
+  most 4 free command tapes, each at most 8 MiB.
+- On the console, the race heap settles near 1950 MB, down from about 2450 MB. It stays flat for 17 minutes.
+- The Switch profiler counts queue submissions again (counter 7).
+- Patches regenerated: shiftglue-sdk `43bbfaa` (base `d16189f`).
+
 ## 0.1.1 - 2026-12-11
 
 Second source-only release. It ships no binaries, no game data and no generated game code.

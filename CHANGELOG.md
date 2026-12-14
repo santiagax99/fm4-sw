@@ -3,7 +3,10 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
-## Unreleased
+## 0.1.5 - 2026-12-15
+
+Sixth source-only release. It ships no binaries, no game data and no generated game code. The shader list holds
+pipeline descriptions only, no shader code.
 
 - Vulkan: no VMA memory budget queries on Switch. NVK computes the budget with `mallinfo()`, which walks the whole heap,
   and VMA asked for it every 30 allocations. On console 2 (Quick Race, one run each), race slow frames went from 166
@@ -11,7 +14,13 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 - Frame resolves: a resolve that fills its surface pitch now clears the shrunk-frame entry. The race ran at 960x540
   and the menus at 1280x720. The fetch used 960x540 for the menus, so they appeared zoomed by 1.333. Checked on the Linux
   reference build: the old build shows the zoom, the fixed build does not. Not yet checked on the console.
-- Patches regenerated: shiftglue-sdk `8dca2be` (base `d16189f`).
+- Mesa: ZCULL for renderings that load depth. NVK reads `NVK_SWITCH_ZCULL_LOAD`, and the SDK cvar `nvk_zcull_load`
+  sets it. The recommended value is 1. In the showroom, 3D windows took about 8-10 ms less. The race did not change.
+  Not yet checked on the console. The patch is `patches/mesa-switch-zcull-load.patch`.
+- Build: `FM4_NX_MESA` picks another NVK SDK folder for the NRO build. The default is `upstream/mesa-sdk`.
+- Performance notes for ZCULL, a fourth CPU core in a test run (reverted), per-draw cost, and audio mixer voices are
+  in [docs/performance.md](docs/performance.md).
+- Patches regenerated: shiftglue-sdk `8dca2be` (base `d16189f`). Mesa patch added: `mesa-switch-zcull-load.patch`.
 
 ## 0.1.4 - 2026-12-14
 

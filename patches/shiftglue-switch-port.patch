@@ -929,6 +929,47 @@ index 00f6339..df1078b 100644
    bool EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
                               VkShaderModule fragment_shader_override = VK_NULL_HANDLE);
    void CreationThread(size_t thread_index);
+diff --git a/include/rex/graphics/vulkan/shared_memory.h b/include/rex/graphics/vulkan/shared_memory.h
+index 104bdad..2e2b78d 100644
+--- a/include/rex/graphics/vulkan/shared_memory.h
++++ b/include/rex/graphics/vulkan/shared_memory.h
+@@ -49,6 +49,17 @@ class VulkanSharedMemory : public SharedMemory {
+ 
+   VkBuffer buffer() const { return buffer_; }
+ 
++  // vulkan_upload_prefetch: requests the exact vertex and index ranges that
++  // earlier draws had to upload inside an open rendering. Call only while no
++  // rendering is open.
++  void PrefetchLearned();
++
++  // Plain counters (GPU thread only): PERF counters compile out in Release.
++  // Index: 0 vertex, 1 index, 2 texture, 3 memexport.
++  uint64_t upload_splits(size_t kind) const { return upload_splits_[kind]; }
++  uint64_t prefetch_requests() const { return prefetch_requests_; }
++  uint64_t prefetch_uploads() const { return prefetch_uploads_; }
++
+  protected:
+   bool AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
+                                         uint32_t length_allocations) override;
+@@ -72,6 +83,18 @@ class VulkanSharedMemory : public SharedMemory {
+ 
+   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+   std::vector<VkBufferCopy> upload_regions_;
++
++  static constexpr size_t kMaxPrefetchRanges = 64;
++  static constexpr uint64_t kPrefetchExpiryFrames = 4;
++  struct PrefetchRange {
++    uint32_t first_page;
++    uint32_t page_count;
++    uint64_t last_hit_frame;
++  };
++  std::vector<PrefetchRange> prefetch_ranges_;
++  uint64_t upload_splits_[4] = {};
++  uint64_t prefetch_requests_ = 0;
++  uint64_t prefetch_uploads_ = 0;
+ };
+ 
+ }  // namespace rex::graphics::vulkan
 diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
 index c425beb..967b74c 100644
 --- a/include/rex/graphics/vulkan/texture_cache.h
@@ -1163,6 +1204,22 @@ index 4c2d6b0..600d779 100644
  
  inline size_t hash_combine(size_t seed) {
    return seed;
+diff --git a/include/rex/perf/counter.h b/include/rex/perf/counter.h
+index a5e5eee..ab10657 100644
+--- a/include/rex/perf/counter.h
++++ b/include/rex/perf/counter.h
+@@ -240,6 +240,11 @@ enum class CounterId : uint16_t {
+   kGpuUploadSplitsVertex,
+   kGpuUploadSplitsIndex,
+   kGpuUploadSplitsTexture,
++  kGpuUploadSplitsMemexport,
++  // Learned 64 KB blocks requested before a rendering opens, and the requests
++  // among them that had pages to upload.
++  kGpuPrefetchBlocks,
++  kGpuPrefetchHits,
+   kGpuUploadBytes,
+   // D3D census (DL-0.1/DL-1.1, pinyon_shift_d3d_census): drawn draws the
+   // census counts as visible to an API-level renderer and as fallback; with
 diff --git a/include/rex/platform.h b/include/rex/platform.h
 index e90418d..4ebadda 100644
 --- a/include/rex/platform.h
@@ -7905,10 +7962,30 @@ index 0000000..a3f0c7c
 +
 +#endif  // REX_PLATFORM_SWITCH
 diff --git a/src/core/perf/counter.cpp b/src/core/perf/counter.cpp
-index fdfee6b..4c0ce04 100644
+index fdfee6b..3eba0ea 100644
 --- a/src/core/perf/counter.cpp
 +++ b/src/core/perf/counter.cpp
-@@ -472,6 +472,8 @@ int64_t ProcessCpuTimeNs() {
+@@ -271,6 +271,9 @@ constexpr const char* kCounterNames[] = {
+     "gpu_upload_splits_vertex",
+     "gpu_upload_splits_index",
+     "gpu_upload_splits_texture",
++    "gpu_upload_splits_memexport",
++    "gpu_prefetch_blocks",
++    "gpu_prefetch_hits",
+     "gpu_upload_bytes",
+     "d3d_census_visible_draws",
+     "d3d_census_fallback_draws",
+@@ -416,6 +419,9 @@ constexpr bool kIsGauge[] = {
+     false,  // kGpuUploadSplitsVertex
+     false,  // kGpuUploadSplitsIndex
+     false,  // kGpuUploadSplitsTexture
++    false,  // kGpuUploadSplitsMemexport
++    false,  // kGpuPrefetchBlocks
++    false,  // kGpuPrefetchHits
+     false,  // kGpuUploadBytes
+     false,  // kD3dCensusVisibleDraws
+     false,  // kD3dCensusFallbackDraws
+@@ -472,6 +478,8 @@ int64_t ProcessCpuTimeNs() {
    user_time.LowPart = user.dwLowDateTime;
    user_time.HighPart = user.dwHighDateTime;
    return int64_t(kernel_time.QuadPart + user_time.QuadPart) * 100;
@@ -7917,7 +7994,7 @@ index fdfee6b..4c0ce04 100644
  #else
    timespec time = {};
    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time)) return 0;
-@@ -688,6 +690,8 @@ int64_t CurrentThreadCpuTimeNs() {
+@@ -688,6 +696,8 @@ int64_t CurrentThreadCpuTimeNs() {
    user_time.LowPart = user.dwLowDateTime;
    user_time.HighPart = user.dwHighDateTime;
    return int64_t(kernel_time.QuadPart + user_time.QuadPart) * 100;
@@ -7926,7 +8003,7 @@ index fdfee6b..4c0ce04 100644
  #else
    timespec time = {};
    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)) return 0;
-@@ -702,6 +706,8 @@ uint64_t ProcessResidentBytes() {
+@@ -702,6 +712,8 @@ uint64_t ProcessResidentBytes() {
      return counters.WorkingSetSize;
    }
    return 0;
@@ -131400,7 +131477,7 @@ index b13ba72..498ec67 100644
    // Offset relative to the beginning of the tile to put it in fewer bits.
    uint32_t sample_count_log2_x = uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index ce34d2a..5d7ef7f 100644
+index ce34d2a..5c6d34a 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -63,6 +63,19 @@
@@ -131427,7 +131504,7 @@ index ce34d2a..5d7ef7f 100644
                       "object slot variant, and whether the wait ran out); 0 turns it off")
      .range(0, 5000)
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
-+REXCVAR_DEFINE_INT32(vulkan_command_pools_idle_max, 4, "GPU/Vulkan",
++REXCVAR_DEFINE_INT32(vulkan_command_pools_idle_max, 16, "GPU/Vulkan",
 +                     "Most idle submission command pools kept for reuse; extra ones are destroyed "
 +                     "to free driver command memory. 0 keeps all")
 +    .range(0, 1024)
@@ -131581,7 +131658,37 @@ index ce34d2a..5d7ef7f 100644
      CheckSubmissionFenceAndDeviceLoss(sampler_overflow_await_submission);
    }
  
-@@ -7679,14 +7787,43 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
+@@ -7486,6 +7594,11 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
+     return draw_fail("update_bindings");
+   }
+ 
++  // With no rendering open, upload what earlier draws had to upload inside one.
++  if (fh1_native_executor_ && !in_render_pass_) {
++    shared_memory_->PrefetchLearned();
++  }
++
+   // Ensure vertex buffers are resident.
+   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
+@@ -7554,6 +7667,9 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
+   // Synchronize the memory pages backing memory scatter export streams, and
+   // calculate the range that includes the streams for the buffer barrier.
+   uint32_t memexport_extent_start = UINT32_MAX, memexport_extent_end = 0;
++  {
++  SharedMemory::UploadKindScope memexport_upload_kind(*shared_memory_,
++                                                      SharedMemory::UploadKind::kMemexport);
+   for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+     uint32_t memexport_range_base_bytes = memexport_range.base_address_dwords << 2;
+     if (!shared_memory_->RequestRange(memexport_range_base_bytes, memexport_range.size_bytes)) {
+@@ -7575,6 +7691,7 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
+       return false;
+     }
+   }
++  }
+ 
+   // NA-2.3: the recorded draw's index version, or one made for the draw
+   // being recorded (the copy is ordered before the draw like the scratch
+@@ -7679,14 +7796,43 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
    uint64_t draw_gpu_timing = UINT64_MAX;
    if (fh1_native_executor_ && REXCVAR_GET(fh1_native_gpu_profile_draws)) {
      draw_gpu_timing = fh1_native_executor_->BeginLabelGpuTiming(
@@ -131626,7 +131733,7 @@ index ce34d2a..5d7ef7f 100644
    if (primitive_processing_result.index_buffer_type ==
            PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
        shader_32bit_index_dma) {
-@@ -9032,7 +9169,17 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -9032,7 +9178,17 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
      if (command_buffer_pair.first > submission_completed_) {
        break;
      }
@@ -131645,7 +131752,7 @@ index ce34d2a..5d7ef7f 100644
      command_buffers_submitted_.pop_front();
    }
  
-@@ -9113,6 +9260,13 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -9113,6 +9269,13 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
    // is still available, and whether the await was successful.
    uint64_t await_submission =
        is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
@@ -131659,7 +131766,7 @@ index ce34d2a..5d7ef7f 100644
    CheckSubmissionFenceAndDeviceLoss(await_submission);
    if (device_lost_ || submission_completed_ < await_submission) {
      return false;
-@@ -9302,6 +9456,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -9302,6 +9465,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
          return false;
        }
        command_buffers_writable_.push_back(command_buffer);
@@ -131671,7 +131778,7 @@ index ce34d2a..5d7ef7f 100644
      }
    }
  
-@@ -9441,6 +9600,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -9441,6 +9609,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
      }
      current_submission_wait_semaphores_.clear();
      command_buffers_submitted_.emplace_back(submission_current, command_buffer);
@@ -131681,7 +131788,7 @@ index ce34d2a..5d7ef7f 100644
      command_buffers_writable_.pop_back();
      // Increments the current submission number, going to the next submission.
      submissions_in_flight_fences_.push_back(fence);
-@@ -9588,7 +9750,8 @@ bool VulkanCommandProcessor::ExecuteSubmission(
+@@ -9588,7 +9759,8 @@ bool VulkanCommandProcessor::ExecuteSubmission(
    {
      ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
          vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
@@ -131691,7 +131798,7 @@ index ce34d2a..5d7ef7f 100644
    }
    if (submit_result != VK_SUCCESS) {
      REXGPU_ERROR("Failed to submit a Vulkan command buffer: {}", int32_t(submit_result));
-@@ -9874,7 +10037,13 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
+@@ -9874,7 +10046,13 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
                           .count());
      lock.lock();
      if (job.tape) {
@@ -131829,7 +131936,7 @@ index 062a8ea..8cce30f 100644
              command_buffer, args.layout, args.stage_flags, args.offset, args.size,
              reinterpret_cast<const uint8_t*>(stream) + sizeof(ArgsVkPushConstants));
 diff --git a/src/graphics/vulkan/fh1_native_executor.cpp b/src/graphics/vulkan/fh1_native_executor.cpp
-index ebccf09..5a61a7d 100644
+index ebccf09..ce185af 100644
 --- a/src/graphics/vulkan/fh1_native_executor.cpp
 +++ b/src/graphics/vulkan/fh1_native_executor.cpp
 @@ -1,6 +1,13 @@
@@ -132144,7 +132251,28 @@ index ebccf09..5a61a7d 100644
      std::vector<std::pair<uint64_t, uint32_t>> heavy;
      for (uint32_t i = 0; i < gpu_label_ticks_.size(); ++i) heavy.emplace_back(gpu_label_ticks_[i], i);
      std::sort(heavy.begin(), heavy.end(), std::greater<>());
-@@ -3977,6 +4098,18 @@ void Fh1NativeExecutor::GpuEndFrame() {
+@@ -3749,6 +3870,20 @@ void Fh1NativeExecutor::LogStats(uint64_t frame) {
+   if (!top.empty()) {
+     REXGPU_INFO("FH1 native executor (Vulkan) renderings ended by other work, per frame: {}", top);
+   }
++  {
++    static uint64_t last[6] = {};
++    const VulkanSharedMemory& memory = *config_.memory;
++    const uint64_t now[6] = {memory.upload_splits(0),     memory.upload_splits(1),
++                             memory.upload_splits(2),     memory.upload_splits(3),
++                             memory.prefetch_requests(), memory.prefetch_uploads()};
++    REXGPU_INFO(
++        "FH1 native executor (Vulkan) upload splits per frame: vertex {:.1f} index {:.1f} texture "
++        "{:.1f} memexport {:.1f} prefetched_blocks {:.1f} prefetch_hits {:.1f}",
++        double(now[0] - last[0]) * per_frame, double(now[1] - last[1]) * per_frame,
++        double(now[2] - last[2]) * per_frame, double(now[3] - last[3]) * per_frame,
++        double(now[4] - last[4]) * per_frame, double(now[5] - last[5]) * per_frame);
++    for (int i = 0; i < 6; ++i) last[i] = now[i];
++  }
+ }
+ 
+ uint32_t Fh1NativeExecutor::GpuBegin() {
+@@ -3977,6 +4112,18 @@ void Fh1NativeExecutor::GpuEndFrame() {
    slot.submission = command_processor_.GetCurrentSubmission();
    slot.pending = true;
    gpu_slot_ = (gpu_slot_ + 1) % kGpuProfileSlots;
@@ -132163,7 +132291,7 @@ index ebccf09..5a61a7d 100644
  }
  
  void Fh1NativeExecutor::GpuDrain() {
-@@ -4054,6 +4187,11 @@ void Fh1NativeExecutor::GpuDrain() {
+@@ -4054,6 +4201,11 @@ void Fh1NativeExecutor::GpuDrain() {
            ++gpu_label_counts_[phase - kGpuPhases];
          }
        }
@@ -132492,10 +132620,19 @@ index c34fbf7..f9c45b9 100644
            (draw_resolution_scale_x() *
                 (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) *
 diff --git a/src/graphics/vulkan/shared_memory.cpp b/src/graphics/vulkan/shared_memory.cpp
-index 2ed8b5a..91f89f1 100644
+index 2ed8b5a..8ec8e7d 100644
 --- a/src/graphics/vulkan/shared_memory.cpp
 +++ b/src/graphics/vulkan/shared_memory.cpp
-@@ -35,6 +35,13 @@ REXCVAR_DEFINE_UINT32(vulkan_sparse_shared_memory_turnip, 1, "GPU/Vulkan",
+@@ -29,12 +29,22 @@
+ REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
+                     "Use sparse shared memory on Vulkan")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(vulkan_upload_prefetch, false, "GPU/Vulkan",
++                    "Learn the page ranges that vertex and index uploads needed inside an open "
++                    "rendering, and request them before the next rendering opens");
+ REXCVAR_DEFINE_UINT32(vulkan_sparse_shared_memory_turnip, 1, "GPU/Vulkan",
+                       "Sparse shared memory on Turnip: 0 never, 1 on the Adreno 740 only "
+                       "(checked with Turnip gen8-v37, NN-6.1), 2 on every Adreno")
      .range(0, 2)
      .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
  
@@ -132509,10 +132646,74 @@ index 2ed8b5a..91f89f1 100644
  namespace rex::graphics::vulkan {
  
  VulkanSharedMemory::VulkanSharedMemory(VulkanCommandProcessor& command_processor,
-@@ -322,6 +329,15 @@ bool VulkanSharedMemory::UploadRanges(
+@@ -300,6 +310,26 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_alloca
+   return true;
+ }
+ 
++void VulkanSharedMemory::PrefetchLearned() {
++  if (!REXCVAR_GET(vulkan_upload_prefetch) || prefetch_ranges_.empty()) {
++    return;
++  }
++  const uint64_t frame = command_processor_.GetCurrentFrame();
++  std::erase_if(prefetch_ranges_, [frame](const PrefetchRange& r) {
++    return frame > r.last_hit_frame + kPrefetchExpiryFrames;
++  });
++  for (const PrefetchRange& r : prefetch_ranges_) {
++    const uint64_t before = upload_request_count();
++    ++prefetch_requests_;
++    PERF_counter_inc(kGpuPrefetchBlocks);
++    RequestRange(r.first_page << page_size_log2(), r.page_count << page_size_log2());
++    if (upload_request_count() != before) {
++      ++prefetch_uploads_;
++      PERF_counter_inc(kGpuPrefetchHits);
++    }
++  }
++}
++
+ bool VulkanSharedMemory::UploadRanges(
+     const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) {
+   if (upload_page_ranges.empty()) {
+@@ -312,16 +342,52 @@ bool VulkanSharedMemory::UploadRanges(
+   if (command_processor_.in_render_pass()) {
+     switch (upload_kind()) {
+       case UploadKind::kIndex:
++        ++upload_splits_[1];
+         PERF_counter_inc(kGpuUploadSplitsIndex);
+         break;
+       case UploadKind::kTexture:
++        ++upload_splits_[2];
+         PERF_counter_inc(kGpuUploadSplitsTexture);
+         break;
++      case UploadKind::kMemexport:
++        ++upload_splits_[3];
++        PERF_counter_inc(kGpuUploadSplitsMemexport);
++        break;
+       default:
++        ++upload_splits_[0];
+         PERF_counter_inc(kGpuUploadSplitsVertex);
          break;
      }
-   }
++    if (REXCVAR_GET(vulkan_upload_prefetch) &&
++        (upload_kind() == UploadKind::kVertex || upload_kind() == UploadKind::kIndex)) {
++      const uint64_t frame = command_processor_.GetCurrentFrame();
++      for (const auto& range : upload_page_ranges) {
++        auto it = std::find_if(
++            prefetch_ranges_.begin(), prefetch_ranges_.end(),
++            [&range](const PrefetchRange& r) { return r.first_page == range.first; });
++        if (it != prefetch_ranges_.end()) {
++          it->last_hit_frame = frame;
++          it->page_count = std::max(it->page_count, range.second);
++        } else if (prefetch_ranges_.size() < kMaxPrefetchRanges) {
++          prefetch_ranges_.push_back({range.first, range.second, frame});
++        } else {
++          *std::min_element(prefetch_ranges_.begin(), prefetch_ranges_.end(),
++                            [](const PrefetchRange& a, const PrefetchRange& b) {
++                              return a.last_hit_frame < b.last_hit_frame;
++                            }) = {range.first, range.second, frame};
++        }
++      }
++    }
++  }
 +#if REX_PLATFORM_SWITCH
 +  {
 +    uint64_t pages = 0;
@@ -132520,7 +132721,7 @@ index 2ed8b5a..91f89f1 100644
 +      pages += range.second;
 +    }
 +    RexSwitchPerfAdd(15, pages << page_size_log2());
-+  }
+   }
 +#endif
    // upload_page_ranges are sorted, use them to determine the range for the
    // ordering barrier.
@@ -137137,10 +137338,10 @@ index 0000000..a1f31cf
 +#endif
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
 new file mode 100644
-index 0000000..a200b75
+index 0000000..4f45145
 --- /dev/null
 +++ b/src/ui/switch_perf.cpp
-@@ -0,0 +1,1759 @@
+@@ -0,0 +1,1771 @@
 +/**
 + * @file        switch_perf.cpp
 + * @brief       Performance measurement on the console, without a debugger
@@ -137938,53 +138139,65 @@ index 0000000..a200b75
 +        return it != v.begin() && t <= (it - 1)->end;
 +      };
 +      std::fprintf(f, "\n== during the hitches: %u frames over 45 ms (%.0f ms in total) ==\n", nt, ms_total);
-+      for (size_t i : order) {
-+        std::vector<u64> pcs;
-+        std::vector<const Sample*> all;
-+        size_t inside_svc = 0;
-+        for (const Sample& m : samples) {
-+          if (m.slot != i || !inside(m.tick)) {
++      const auto print_threads = [&](const auto& pred) {
++        for (size_t i : order) {
++          std::vector<u64> pcs;
++          std::vector<const Sample*> all;
++          size_t inside_svc = 0;
++          for (const Sample& m : samples) {
++            if (m.slot != i || !pred(m.tick)) {
++              continue;
++            }
++            all.push_back(&m);
++            if (AfterSvc(m.pc)) {
++              ++inside_svc;
++            } else {
++              pcs.push_back(m.pc);
++            }
++          }
++          if (all.size() < 5) {
 +            continue;
 +          }
-+          all.push_back(&m);
-+          if (AfterSvc(m.pc)) {
-+            ++inside_svc;
-+          } else {
-+            pcs.push_back(m.pc);
++          const Slot& s = g_slots[i];
++          std::fprintf(f, "-- thread \"%s\": %zu samples during the hitches, %.0f%% waiting in the kernel\n",
++                       s.name[0] ? s.name : "?", all.size(), double(inside_svc) * 100.0 / double(all.size()));
++          const auto h = Histogram(pcs);
++          for (size_t k = 0; k < h.size() && k < 25; ++k) {
++            std::fprintf(f, "   %5.1f%%  pc ", double(h[k].n) * 100.0 / double(all.size()));
++            PrintAddr(f, h[k].addr);
++            std::fputc('\n', f);
++          }
++          std::sort(all.begin(), all.end(), [](const Sample* a, const Sample* b) {
++            return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
++          });
++          std::vector<std::pair<const Sample*, u32>> stack_groups;
++          for (const Sample* m : all) {
++            if (stack_groups.empty() || std::memcmp(stack_groups.back().first->frames, m->frames, sizeof(m->frames)) != 0) {
++              stack_groups.push_back({m, 1});
++            } else {
++              ++stack_groups.back().second;
++            }
++          }
++          std::sort(stack_groups.begin(), stack_groups.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
++          for (size_t k = 0; k < stack_groups.size() && k < 10; ++k) {
++            std::fprintf(f, "   %5.1f%%  stack", double(stack_groups[k].second) * 100.0 / double(all.size()));
++            for (size_t j = 0; j < kFrames && stack_groups[k].first->frames[j]; ++j) {
++              std::fputs(j == 0 ? " " : " <- ", f);
++              PrintAddr(f, stack_groups[k].first->frames[j]);
++            }
++            std::fputc('\n', f);
 +          }
 +        }
-+        if (all.size() < 5) {
-+          continue;
-+        }
-+        const Slot& s = g_slots[i];
-+        std::fprintf(f, "-- thread \"%s\": %zu samples during the hitches, %.0f%% waiting in the kernel\n",
-+                     s.name[0] ? s.name : "?", all.size(), double(inside_svc) * 100.0 / double(all.size()));
-+        const auto h = Histogram(pcs);
-+        for (size_t k = 0; k < h.size() && k < 25; ++k) {
-+          std::fprintf(f, "   %5.1f%%  pc ", double(h[k].n) * 100.0 / double(all.size()));
-+          PrintAddr(f, h[k].addr);
-+          std::fputc('\n', f);
-+        }
-+        std::sort(all.begin(), all.end(), [](const Sample* a, const Sample* b) {
-+          return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
-+        });
-+        std::vector<std::pair<const Sample*, u32>> stack_groups;
-+        for (const Sample* m : all) {
-+          if (stack_groups.empty() || std::memcmp(stack_groups.back().first->frames, m->frames, sizeof(m->frames)) != 0) {
-+            stack_groups.push_back({m, 1});
-+          } else {
-+            ++stack_groups.back().second;
-+          }
-+        }
-+        std::sort(stack_groups.begin(), stack_groups.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-+        for (size_t k = 0; k < stack_groups.size() && k < 10; ++k) {
-+          std::fprintf(f, "   %5.1f%%  stack", double(stack_groups[k].second) * 100.0 / double(all.size()));
-+          for (size_t j = 0; j < kFrames && stack_groups[k].first->frames[j]; ++j) {
-+            std::fputs(j == 0 ? " " : " <- ", f);
-+            PrintAddr(f, stack_groups[k].first->frames[j]);
-+          }
-+          std::fputc('\n', f);
-+        }
++      };
++      print_threads(inside);
++      // The longest hitch alone, so a one-off long frame is not mixed with the short ones.
++      const WindowHitch longest = *std::max_element(v.begin(), v.end(), [](const WindowHitch& a, const WindowHitch& b) {
++        return a.end - a.start < b.end - b.start;
++      });
++      const double longest_ms = double(longest.end - longest.start) * 1000.0 / double(tick_freq);
++      if (longest_ms >= 500.0) {
++        std::fprintf(f, "\n== during the longest hitch: %.0f ms ==\n", longest_ms);
++        print_threads([&longest](u64 t) { return longest.start <= t && t <= longest.end; });
 +      }
 +    }
 +  }

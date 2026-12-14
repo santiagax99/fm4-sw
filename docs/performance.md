@@ -2030,3 +2030,25 @@ New notes on this topic go at the end of this file.
   - Console 2, 12-car race: the median GPU frame went from 38.0 ms to 33.7 ms. The change came
     from the console config. The config had overridden the built-in Switch transfer skip list.
     The config no longer does. No code changed.
+
+- **Idle command pools, and the longest-hitch stacks** (2026-12-14).
+  - Cause: with 4 idle pools and 16 live pools, NVK destroyed and recreated command pools all
+    the time. During hitches, GPU Submission spent about 30 % of its samples in
+    `nvk_cmd_pool_alloc_mem` (GPU address space allocation and mapping). GPU Recorder spent
+    its time in `vkDestroyCommandPool`.
+  - Change: `vulkan_command_pools_idle_max` defaults to 16.
+  - Console 2, Bernese Alps Festival Circuit Quick Race, autopilot, sampler on:
+
+    | run | slow frames in the race | time lost | mapping time, ms a second | median GPU frame |
+    |---|---|---|---|---|
+    | 4 idle pools (log 022) | 326 | 17.3 s | 138 | n/a |
+    | 16 idle pools (log 023) | 138 | 8.9 s | 26 | 33.1 ms |
+    | 16 idle pools (log 024) | 166 | 9.9 s | 26 | 34.1 ms |
+
+  - Memory: malloc peak +38 MB, NvMap +29 MB.
+  - Prefetch (logs 021 and 020): the learned vertex and index prefetch
+    (`vulkan_upload_prefetch`) gave a median GPU frame of 33.4 ms (log 021) against 33.7 ms
+    (log 020). The main scene took 12.1 ms against 13.5 ms. Upload splits are no longer a main
+    cost, so the prefetch stays off by default.
+  - The Switch sampler prints a "longest hitch" section. It shows the per-thread stacks of the
+    single longest frame of the interval, when that frame is 500 ms or more.

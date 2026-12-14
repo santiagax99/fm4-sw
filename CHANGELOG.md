@@ -23,7 +23,13 @@ Releases come first. The daily log follows. Details and per-run numbers are in
   and GPU time, and the skipped texture reloads.
 - Console 2, 12-car race: the median GPU frame went from 38.0 ms to 33.7 ms. The console config had overridden the
   built-in Switch transfer skip list. The config no longer does. This was a config change only.
-- Patches regenerated: shiftglue-sdk `d8d42dc` (base `d16189f`), fm4-static-recomp `a423d66` (base `160ef51`).
+- Vulkan: 16 idle command pools instead of 4. Pool destruction and creation stopped during hitches. On console 2
+  (Bernese Alps quick race), the time lost to slow frames went from 17.3 s to 8.9 to 9.9 s. Memory went up by
+  about 38 MB (malloc peak) and 29 MB (NvMap).
+- Vertex and index upload prefetch (`vulkan_upload_prefetch`), off by default. It did not gain on console 2: the
+  median GPU frame was 33.4 ms with it and 33.7 ms without it.
+- Switch sampler: a "longest hitch" section with the per-thread stacks of the longest hitch, when it is 500 ms or more.
+- Patches regenerated: shiftglue-sdk `c564d69` (base `d16189f`), fm4-static-recomp `a423d66` (base `160ef51`).
 
 ## 0.1.3 - 2026-12-13
 

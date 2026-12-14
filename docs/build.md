@@ -35,7 +35,7 @@ Attach with `ssh -t <build-server> tmux attach -t fm4`.
 ### Build outputs
 
 - Host code generator: `upstream/shiftglue-sdk/out/linux-amd64/Release/rexglue`.
-- NVK driver: `upstream/mesa-sdk/opt/devkitpro/portlibs/switch/lib/libvulkan.a`.
+- NVK driver: `upstream/mesa-sdk/opt/devkitpro/portlibs/switch/lib/libvulkan.a`. Set `FM4_NX_MESA` to another `portlibs/switch` folder to build the NRO against a different NVK SDK.
 - masseffect-nx SDK for Switch: all 531 targets build (`upstream/masseffect-nx/out/sdk-nx`).
 - `vk_link_probe` (`tools/nx-probe`): a libnx executable calling `vkCreateInstance` links against
   the fixed NVK archive (931 AArch64 objects, none x86-64); 29 MB ELF with NVK and NAK inside.

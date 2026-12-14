@@ -2072,3 +2072,43 @@ New notes on this topic go at the end of this file.
     (763 MB before, 773 MB after).
   - Two runs of the same code (logs 023 and 024) differed by 138 against 166 slow frames. The
     gain above is one measurement per side, so treat it as a single result.
+
+- **ZCULL for renderings that load depth** (runs 048 and 049).
+  - Mode 1 (conservative load) gives every rendering that loads its depth buffer a ZCULL plane.
+  - Showroom: the 3D windows took 50-60 ms before, 46-48 ms with mode 1, and 43-52 ms with mode 2.
+    Mode 1 saves about 8-10 ms.
+  - Race: no change. The guest took about 26 ms per frame in all three runs.
+  - Mode 2 (saved plane) gave nothing over mode 1. Use mode 1 (`nvk_zcull_load = 1`).
+  - No rendering artifacts in the showroom or the race.
+
+- **Fourth CPU core, test only** (run 050, reverted).
+  - The homebrew loader limits the process to cores 0-2 through the NPDM. With cores 0-3 in the
+    kernel capabilities, the process gets mask 0xF, and the game threads run on core 3.
+  - Race: CPU use rose to 302-322 %, fps 29.4-31.2, and slow frames fell from 188 to 88 (-53 %).
+  - No problems seen. The change was reverted. It is not part of the port.
+
+- **Per-draw cost against pixel work** (runs 052 and 053).
+  - `fh1_debug_tiny_draws` keeps only the first triangle of each draw.
+  - At the same spot on the grid, the normal picture took about 27 ms of GPU time per frame (22-34 ms).
+  - With tiny draws it took 17-18 ms while the car pack was near, and 11.5 ms after the pack drove away.
+  - So about 10-16 ms is triangle and pixel work. The other 11-17 ms is per-draw cost plus the
+    full-screen passes, because tiny draws keep half of each full-screen pass.
+  - Both costs matter. Per-draw cost and the full-screen passes are both worth work.
+
+- **Audio mixer voices** (Linux, Catalunya, 12 cars, native audio 2 / 31).
+  - Per second in the race: 18-19k voice mixes (82B4A208), 7.4-8.1k resamples (82BAE560),
+    1.7k BiquadB, 0.8k Biquad, and 2.25k block filter calls.
+  - Silent input made up 1.5-2.7 % of the mixes and resamples. Skipping silent voices saves almost nothing.
+  - A zero gain does not stop the resampler. The graph walk at 82B52310 runs the voice before the gain test.
+  - The game caps voices in `Media/audio/AudioEngineConfig.xml` with `maxEngineIntake`, `maxExhaustL`,
+    `maxTire`, and others. All are set to 4.
+    - Caps from 4 to 2 cut voices by 16-19 %. Caps at 1 cut them by 25-29 %.
+      `numSoftwareChannels` from 75 to 40 had no effect.
+    - Console 2: the mixer thread used 56-59 % of a core with the original file, 40-42 % with cap 1,
+      and 42-49 % with cap 2.
+    - Rejected. The cap counts the player car, and the game does not give the free slots to the
+      nearest opponents. With cap 1 only the player engine plays. With cap 2 the opponents next to
+      the player stay silent.
+  - Races are GPU bound now. In run 055, 336 of 418 slow frames waited for the GPU, so the mixer is
+    not the limit.
+  - The diagnostic counter is not in the repository.

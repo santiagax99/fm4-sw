@@ -9,7 +9,8 @@ P=$HOME/fm4-switch
 FM4=$P/upstream/fm4-static-recomp
 SDK=$P/upstream/shiftglue-sdk
 TOOLCHAIN=$P/upstream/masseffect-nx/tools/switch/cmake/switch-devkitA64.cmake
-MESA=$P/upstream/mesa-sdk/opt/devkitpro/portlibs/switch
+# FM4_NX_MESA: another NVK SDK folder (such as a private Mesa build), default upstream/mesa-sdk.
+MESA=${FM4_NX_MESA:-$P/upstream/mesa-sdk/opt/devkitpro/portlibs/switch}
 CODEGEN=$SDK/out/linux-amd64/Release/rexglue
 # FM4_NX_OUT and FM4_NX_CXXFLAGS build a variant in its own folder (CMake takes CXXFLAGS only when
 # it configures a new folder), e.g. FM4_NX_OUT=$HOME/fm4-switch/out/fm4-nx-plain FM4_NX_CXXFLAGS=-DREX_PLAIN_STACK.

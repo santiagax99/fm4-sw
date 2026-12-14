@@ -24,7 +24,7 @@ for tree in upstream/shiftglue-sdk upstream/fm4-static-recomp tools; do
     "$L/$tree/" "$SERVER:$R/$tree/"
 done
 
-ssh "$SERVER" "cd ~/$R && flock .build.lock env FM4_NX_OUT=\$HOME/$R/out/$NAME JOBS=$JOBS \
+ssh "$SERVER" "cd ~/$R && flock .build.lock env FM4_NX_OUT=\$HOME/$R/out/$NAME JOBS=$JOBS ${FM4_NX_MESA:+FM4_NX_MESA=$FM4_NX_MESA} \
   tools/fm4-switch-build.sh > out/$NAME.server-build.log 2>&1; echo build-exit=\$? >> out/$NAME.server-build.log; \
   tail -3 out/$NAME.server-build.log"
 

@@ -20,7 +20,7 @@
     "shiftglue-sdk": {
       "base": "d16189f",
       "patched_with": "patches/shiftglue-switch-port.patch",
-      "port_head": "c564d69"
+      "port_head": "c0629ee"
     },
     "fm4-static-recomp": {
       "base": "160ef51",

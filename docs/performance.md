@@ -2052,3 +2052,23 @@ New notes on this topic go at the end of this file.
     cost, so the prefetch stays off by default.
   - The Switch sampler prints a "longest hitch" section. It shows the per-thread stacks of the
     single longest frame of the interval, when that frame is 500 ms or more.
+
+- **VMA memory budget off on Switch** (2026-12-14).
+  - Cause: VMA re-reads the memory budget every 30 allocations when
+    `VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT` is set. On Switch, NVK computes the budget
+    with newlib `mallinfo()`, which walks the whole heap under the malloc lock.
+  - Change: the Switch build no longer sets that flag. `LogMemoryBudget` still reads
+    `VK_EXT_memory_budget` once a second, so the texture cache budget is unchanged.
+  - Console 2, Bernese Alps Quick Race, autopilot, sampler on, NRO `612856ea`. One run each:
+
+    | run | race slow frames | lost time | slow frames, race start excluded | lost time, race start excluded |
+    |---|---|---|---|---|
+    | with the budget query (log 024) | 166 | 9.9 s | 164 | 6.6 s |
+    | without it (log 025) | 119 | 7.7 s | 117 | 4.4 s |
+
+  - The race-start frames are the game's one-off car setup. They take about 2.1 s and 1.4 s in
+    both runs.
+  - `mallinfo` is gone from the GPU Recorder stacks. The heap minimum stayed near 770 MB
+    (763 MB before, 773 MB after).
+  - Two runs of the same code (logs 023 and 024) differed by 138 against 166 slow frames. The
+    gain above is one measurement per side, so treat it as a single result.

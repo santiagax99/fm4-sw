@@ -140663,6 +140663,24 @@ index 7df873d..9ff81c9 100644
  #ifdef VK_USE_PLATFORM_WIN32_KHR
    if (vulkan_instance->extensions_.ext_KHR_win32_surface) {
  #include <rex/ui/vulkan/functions/instance_khr_win32_surface.inc>
+diff --git a/src/ui/vulkan/vulkan_mem_alloc.cpp b/src/ui/vulkan/vulkan_mem_alloc.cpp
+index 0f5349a..8dc1f3e 100644
+--- a/src/ui/vulkan/vulkan_mem_alloc.cpp
++++ b/src/ui/vulkan/vulkan_mem_alloc.cpp
+@@ -66,9 +66,13 @@ VmaAllocator CreateVmaAllocator(const VulkanDevice* const vulkan_device,
+   if (vulkan_instance->extensions().ext_1_1_KHR_get_physical_device_properties2) {
+     vma_vulkan_functions.vkGetPhysicalDeviceMemoryProperties2KHR =
+         ifn.vkGetPhysicalDeviceMemoryProperties2;
++#if !REX_PLATFORM_SWITCH
++    // Not on Switch: NVK computes the budget with newlib mallinfo(), which walks the whole heap
++    // under the malloc lock, and VMA fetches it every 30 allocations.
+     if (vulkan_device->extensions().ext_EXT_memory_budget) {
+       allocator_create_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+     }
++#endif
+   }
+   if (vulkan_device->extensions().ext_1_3_KHR_maintenance4) {
+     vma_vulkan_functions.vkGetDeviceBufferMemoryRequirements =
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
 index 669fe49..cef7365 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp

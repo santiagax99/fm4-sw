@@ -3,6 +3,13 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
+## Unreleased
+
+- Vulkan: no VMA memory budget queries on Switch. NVK computes the budget with `mallinfo()`, which walks the whole heap,
+  and VMA asked for it every 30 allocations. On console 2 (Quick Race, one run each), race slow frames went from 166
+  to 119, and lost time from 9.9 s to 7.7 s. The texture cache budget is unchanged.
+- Patches regenerated: shiftglue-sdk `c0629ee` (base `d16189f`).
+
 ## 0.1.4 - 2026-12-14
 
 Fifth source-only release. It ships no binaries, no game data and no generated game code. The shader list holds

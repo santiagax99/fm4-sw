@@ -21,7 +21,7 @@ Open items (details in the topic files):
   build (projected 340-355 MB after a 2-lap Nordschleife, goal about 400 MB) is pending ([memory.md](memory.md)).
 - The texture reuse is checked on the console. The shipped shader list is checked on Linux only (performance.md,
   2026-12-14). The release zip must include `config/shaders` at `/switch/fm4/config/shaders`. The NRO build does not pack it yet.
-- The ZCULL work of the shader/GPU work is not merged yet. `nvk_zcull_load` is an inert cvar for now.
+- The ZCULL work for renderings that load depth is merged as `patches/mesa-switch-zcull-load.patch`. `nvk_zcull_load` is no longer inert. Recommended value: 1. ZCULL logs no mode line, so there is no log line to check the value.
 - Some audio streams (music) can still drag. Several Horizon performance features of masseffect-nx are not ported ([build.md](build.md)).
 - The console showed intermittent Atmosphère panics at guest start ([stability.md](stability.md)).
 - No release builds: a build contains code generated from the game and cannot be distributed.

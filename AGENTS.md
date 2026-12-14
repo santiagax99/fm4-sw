@@ -29,7 +29,7 @@ Clone the bases into `upstream/`, then apply the patches in this order:
 | shiftglue-sdk (branch `fm4-static-recomp`) | `d16189f` | `patches/shiftglue-switch-port.patch` |
 | fm4-static-recomp | `160ef51` | `patches/fm4-static-recomp-switch.patch` |
 | masseffect-nx (Horizon layer source, build scripts) | `650e14e` | `patches/masseffect-nx-ffmpeg-switch-config.patch` |
-| mesa-switch (NVK for Horizon) | `d4a00ea0ab3` | masseffect-nx `mesa/mesa-switch-masseffect.patch`, then `patches/mesa-switch-rust-target.patch`, `mesa-switch-va-low.patch`, `mesa-switch-build-opt2.patch` |
+| mesa-switch (NVK for Horizon) | `d4a00ea0ab3` | masseffect-nx `mesa/mesa-switch-masseffect.patch`, then `patches/mesa-switch-rust-target.patch`, `mesa-switch-va-low.patch`, `mesa-switch-build-opt2.patch`, `mesa-switch-zcull-load.patch` |
 | Ryubing/Ryujinx 1.4.0 (test emulator, optional) | 1.4.0 | `patches/ryujinx-*.patch` |
 
 A patch is `git diff <base> HEAD` of the `switch-port` commits in that tree. Regenerate it when the

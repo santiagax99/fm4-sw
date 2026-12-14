@@ -1,0 +1,358 @@
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index 45eb338..bc9bea6 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -1305,6 +1305,8 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
+             nvk_cmd_fill_memory_ce(cmd, image->zcull.addr, image->zcull.nil.size_B, 0);
+             initialized_zcull = true;
+          }
++         /* The depth contents are undefined now; a zeroed plane does not match. */
++         nvk_image_zcull_invalidate(image);
+       }
+    }
+ 
+diff --git a/src/nouveau/vulkan/nvk_cmd_clear.c b/src/nouveau/vulkan/nvk_cmd_clear.c
+index ee9904f..73adbef 100644
+--- a/src/nouveau/vulkan/nvk_cmd_clear.c
++++ b/src/nouveau/vulkan/nvk_cmd_clear.c
+@@ -170,11 +170,19 @@ nvk_CmdClearAttachments(VkCommandBuffer commandBuffer,
+    }
+ 
+    bool clear_depth = false, clear_stencil = false;
++#ifdef HAVE_SWITCH_PLATFORM
++   float zcull_clear_depth = 0.0f;
++   bool zcull_clear_depth_valid = false;
++#endif
+    for (uint32_t i = 0; i < attachmentCount; i++) {
+       if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+          P_IMMD(p, NV9097, SET_Z_CLEAR_VALUE,
+                 fui(pAttachments[i].clearValue.depthStencil.depth));
+          clear_depth = true;
++#ifdef HAVE_SWITCH_PLATFORM
++         zcull_clear_depth = pAttachments[i].clearValue.depthStencil.depth;
++         zcull_clear_depth_valid = true;
++#endif
+       }
+ 
+       if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+@@ -211,6 +219,25 @@ nvk_CmdClearAttachments(VkCommandBuffer commandBuffer,
+    if (clear_depth || clear_stencil)
+       emit_clear_rects(cmd, -1, clear_depth, clear_stencil, rectCount, pRects);
+ 
++#ifdef HAVE_SWITCH_PLATFORM
++   /* Stale ZCULL bounds after an in-rendering depth clear could cull
++    * fragments the real depth test would pass.  The conservative reset makes
++    * ZCULL cull nothing until draws teach it again.  Same sequence and order
++    * as nvk_CmdBeginRendering (clear value, then CLEAR_ZCULL_REGION).
++    */
++   if (zcull_clear_depth_valid && cmd->state.gfx.render.zcull_enabled) {
++      p = nvk_cmd_buffer_push(cmd, 4);
++      P_IMMD(p, NV9097, SET_Z_CLEAR_VALUE, fui(zcull_clear_depth));
++      P_IMMD(p, NV9097, CLEAR_ZCULL_REGION, {
++         .z_enable = true,
++         .stencil_enable = false,
++         .use_clear_rect = false,
++         .use_rt_array_index = false,
++         .make_conservative = true,
++      });
++   }
++#endif
++
+    if (stash_window_clip) {
+       p = nvk_cmd_buffer_push(cmd, 2);
+       /* Restore stashed WINDOW_CLIP value */
+@@ -248,6 +275,8 @@ clear_image(struct nvk_cmd_buffer *cmd,
+    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+    ASSERTED VkResult result;
+ 
++   nvk_image_zcull_invalidate(image);
++
+    for (uint32_t r = 0; r < range_count; r++) {
+       const uint32_t level_count =
+          vk_image_subresource_level_count(&image->vk, &ranges[r]);
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index c7cd0a5..5aa7f62 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -1706,8 +1706,18 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       (zcull_plane ||
+        pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+ #ifdef HAVE_SWITCH_PLATFORM
+-   use_zcull &= zcull_image != NULL &&
+-                (zcull_plane != NULL || zcull_image->zcull.transient_eligible);
++   /* With NVK_SWITCH_ZCULL_LOAD >= 1 a LOAD rendering may use ZCULL too: it
++    * takes the saved plane while valid (mode 2) and starts conservatively
++    * otherwise.
++    */
++   use_zcull = pdev->info.has_zcull_info &&
++      pRenderingInfo->pDepthAttachment != NULL &&
++      pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
++      zcull_image != NULL &&
++      (zcull_plane != NULL ||
++       (pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
++        nvk_switch_zcull_load_mode() >= 1)) &&
++      (zcull_plane != NULL || zcull_image->zcull.transient_eligible);
+ #endif
+    render->zcull_enabled = use_zcull;
+ 
+@@ -1893,7 +1903,20 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+          VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+          pRenderingInfo->pDepthAttachment->loadOp;
+       float depth = 0.0f;
++#ifdef HAVE_SWITCH_PLATFORM
++      /* LOAD_ZCULL on a plane that may not match the depth contents is
++       * dangerous, so LOAD takes the conservative path unless the plane is
++       * known valid.
++       */
++      VkAttachmentLoadOp eff_load_op = load_op;
++      if (load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
++          !(zcull_plane != NULL &&
++            (zcull_plane->valid || nvk_switch_zcull_load_mode() < 2)))
++         eff_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++      switch (eff_load_op) {
++#else
+       switch (load_op) {
++#endif
+          case VK_ATTACHMENT_LOAD_OP_CLEAR:
+             depth =
+                pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+@@ -2008,12 +2031,25 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+    struct nvk_rendering_state *render = &cmd->state.gfx.render;
+ 
+    struct nvk_image *zcull_image = nvk_get_zcull_image(render);
++   bool zcull_stored = false;
+    if (render->zcull_enabled && zcull_image && zcull_image->zcull.addr != 0 &&
+        !(render->flags & VK_RENDERING_SUSPENDING_BIT) &&
+        render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+       P_IMMD(p, NV9097, STORE_ZCULL, 0);
++      zcull_stored = true;
+    }
++#ifdef HAVE_SWITCH_PLATFORM
++   /* Any depth write not followed by STORE_ZCULL leaves the saved plane stale.
++    * nvk_get_zcull_image() can return NULL for a rendering that still writes
++    * the image, so go through the attachment view directly.
++    */
++   if (render->depth_att.iview != NULL) {
++      struct nvk_image *depth_image =
++         (struct nvk_image *)render->depth_att.iview->vk.image;
++      depth_image->zcull.valid = zcull_stored;
++   }
++#endif
+ 
+    if (!(render->flags & VK_RENDERING_SUSPENDING_BIT)) {
+       for (uint32_t i = 0; i < render->color_att_count; i++) {
+diff --git a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
+index 4ea9cf8..6ce2082 100644
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -269,8 +269,11 @@ nvk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+                   const VkBlitImageInfo2 *pBlitImageInfo)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(nvk_image, blit_dst, pBlitImageInfo->dstImage);
+    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+ 
++   nvk_image_zcull_invalidate(blit_dst);
++
+    struct nvk_meta_save_gfx save;
+    nvk_meta_begin_gfx(cmd, &save);
+ 
+@@ -284,8 +287,11 @@ nvk_CmdResolveImage2(VkCommandBuffer commandBuffer,
+                      const VkResolveImageInfo2 *pResolveImageInfo)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(nvk_image, resolve_dst, pResolveImageInfo->dstImage);
+    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+ 
++   nvk_image_zcull_invalidate(resolve_dst);
++
+    struct nvk_meta_save_gfx save;
+    nvk_meta_begin_gfx(cmd, &save);
+ 
+@@ -483,6 +489,8 @@ nvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(nvk_image, dst, pCopyBufferToImageInfo->dstImage);
+ 
++   nvk_image_zcull_invalidate(dst);
++
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+    if (!nvk_copy_prefers_copy_engine(cmd) &&
+        (queue_flags & VK_QUEUE_COMPUTE_BIT) &&
+@@ -524,6 +532,8 @@ nvk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(nvk_image, src, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(nvk_image, dst, pCopyImageInfo->dstImage);
+ 
++   nvk_image_zcull_invalidate(dst);
++
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+    if (nvk_copy_prefers_copy_engine(cmd)) {
+       nvk_cmd_copy_image_ce(cmd, pCopyImageInfo);
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index dbd927a..1096ca8 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -12,6 +12,7 @@
+ #include "nvk_physical_device.h"
+ #include "nvkmd/nvkmd.h"
+ #include "util/detect_os.h"
++#include "util/u_debug.h"
+ #include "vk_android.h"
+ #include "vk_enum_to_str.h"
+ #include "vk_format.h"
+@@ -1149,7 +1150,20 @@ nvk_image_init(struct nvk_device *dev,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+ #endif
+ 
+-   if (zcull_layout && !(image->vk.usage & ~ZCULL_COMPATIBLE_IMAGE_USAGE)) {
++   image->zcull.valid = false;
++#ifdef __SWITCH__
++   /* Transient-eligible images get a saved plane too (LOAD renderings use it
++    * only while zcull.valid is set), even when usage includes TRANSFER_DST,
++    * but only in mode 2.
++    */
++   const bool want_zcull_plane =
++      (image->zcull.transient_eligible && nvk_switch_zcull_load_mode() >= 2) ||
++      (zcull_layout && !(image->vk.usage & ~ZCULL_COMPATIBLE_IMAGE_USAGE));
++#else
++   const bool want_zcull_plane =
++      zcull_layout && !(image->vk.usage & ~ZCULL_COMPATIBLE_IMAGE_USAGE);
++#endif
++   if (want_zcull_plane) {
+       image->zcull.nil = nil_zcull_new(&pdev->info.zcull_info, 0, 0,
+                                        image->vk.extent.width,
+                                        image->vk.extent.height);
+@@ -1757,6 +1771,19 @@ nvk_image_plane_bind(struct nvk_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++DEBUG_GET_ONCE_NUM_OPTION(nvk_switch_zcull_load, "NVK_SWITCH_ZCULL_LOAD", 0)
++
++int
++nvk_switch_zcull_load_mode(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      long v = debug_get_option_nvk_switch_zcull_load();
++      mode = v < 0 ? 0 : v > 2 ? 2 : (int)v;
++   }
++   return mode;
++}
++
+ static VkResult
+ nvk_image_zcull_bind(struct nvk_zcull_plane *zcull,
+                      struct nvk_device_memory *mem,
+@@ -1766,10 +1793,13 @@ nvk_image_zcull_bind(struct nvk_zcull_plane *zcull,
+    /* External writers cannot maintain our saved depth hierarchy. */
+    if ((mem->mem->flags & NVKMD_MEM_SHARED) || mem->vk.host_ptr != NULL) {
+       zcull->addr = 0;
++      zcull->valid = false;
+       return VK_SUCCESS;
+    }
+ #endif
+ 
++   /* New backing memory: whatever the plane held before is gone. */
++   zcull->valid = false;
+    offset_B += zcull->plane_offset_B;
+    assert(offset_B % zcull->nil.align_B == 0);
+    zcull->addr = mem->mem->va->addr + offset_B;
+diff --git a/src/nouveau/vulkan/nvk_image.h b/src/nouveau/vulkan/nvk_image.h
+index 6dd4c3d..f28624e 100644
+--- a/src/nouveau/vulkan/nvk_image.h
++++ b/src/nouveau/vulkan/nvk_image.h
+@@ -93,6 +93,12 @@ struct nvk_zcull_plane {
+    uint64_t addr;
+    uint64_t plane_offset_B;
+    bool transient_eligible;
++   /* The saved plane matches the depth contents: set after STORE_ZCULL, cleared
++    * by any other write to the image (transfer, clear, a rendering without
++    * ZCULL, an UNDEFINED transition). Tracked at record time, so it assumes
++    * command buffers execute in recording order.
++    */
++   bool valid;
+ };
+ 
+ struct nvk_image {
+@@ -157,6 +163,21 @@ struct nvk_image {
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+ 
++/* NVK_SWITCH_ZCULL_LOAD, read once (default 0, untested on hardware): 0 = ZCULL only as before, 1 = LOAD
++ * renderings of transient-eligible images start ZCULL conservatively, 2 = also
++ * a saved plane for them, used by LOAD while it is valid. Switch-only.
++ */
++int nvk_switch_zcull_load_mode(void);
++
++/* Call for every non-rendering write to the image: the saved ZCULL plane no
++ * longer matches the depth contents afterwards.
++ */
++static inline void
++nvk_image_zcull_invalidate(struct nvk_image *image)
++{
++   image->zcull.valid = false;
++}
++
+ static inline uint64_t
+ nvk_image_plane_base_address(const struct nvk_image_plane *plane)
+ {
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index a9a7985..105616c 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -349,8 +349,8 @@ static bool
+ nvk_sparse_binding_supported(const struct nv_device_info *info)
+ {
+ #ifdef __SWITCH__
+-   /* Switch has no ctx_bind implementation; disable sparse features until
+-    * vkQueueBindSparse can be supported.
++   /* Sparse images stay off on Switch (tiling and PTE-kind handling are not
++    * checked there); sparse buffers are enabled via nvk_sparse_buffer_supported.
+     */
+    (void)info;
+    return false;
+@@ -359,6 +359,21 @@ nvk_sparse_binding_supported(const struct nv_device_info *info)
+ #endif
+ }
+ 
++/* Sparse buffers only.  The Switch backend binds and unbinds GPU VA ranges synchronously
++ * (nvkmd_switch_ctx_bind, nouveau_horizon_va_bind), which is all sparse buffer residency needs;
++ * sparse images also need tiling and PTE-kind handling that is not checked there yet.
++ */
++static bool
++nvk_sparse_buffer_supported(const struct nv_device_info *info)
++{
++#ifdef __SWITCH__
++   (void)info;
++   return true;
++#else
++   return nvk_sparse_binding_supported(info);
++#endif
++}
++
+ static void
+ nvk_get_device_features(const struct nv_device_info *info,
+                         const struct vk_device_extension_table *supported_extensions,
+@@ -413,12 +428,12 @@ nvk_get_device_features(const struct nv_device_info *info,
+       .shaderInt16 = true,
+       .shaderResourceResidency = info->cls_eng3d >= VOLTA_A,
+       .shaderResourceMinLod = info->cls_eng3d >= VOLTA_A,
+-      .sparseBinding = nvk_sparse_binding_supported(info),
++      .sparseBinding = nvk_sparse_buffer_supported(info),
+       .sparseResidency2Samples = nvk_sparse_binding_supported(info),
+       .sparseResidency4Samples = nvk_sparse_binding_supported(info),
+       .sparseResidency8Samples = nvk_sparse_binding_supported(info),
+       .sparseResidencyAliased = nvk_sparse_binding_supported(info),
+-      .sparseResidencyBuffer = nvk_sparse_binding_supported(info),
++      .sparseResidencyBuffer = nvk_sparse_buffer_supported(info),
+       .sparseResidencyImage2D = nvk_sparse_binding_supported(info),
+       .sparseResidencyImage3D = nvk_sparse_binding_supported(info),
+       .variableMultisampleRate = true,
+@@ -1712,7 +1727,7 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
+    VkQueueFlags queue_flags = VK_QUEUE_GRAPHICS_BIT |
+                               VK_QUEUE_COMPUTE_BIT |
+                               VK_QUEUE_TRANSFER_BIT;
+-   if (nvk_sparse_binding_supported(&nvkmd->dev_info))
++   if (nvk_sparse_buffer_supported(&nvkmd->dev_info))
+       queue_flags |= VK_QUEUE_SPARSE_BINDING_BIT;
+ 
+    pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {

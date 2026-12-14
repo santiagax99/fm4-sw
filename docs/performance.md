@@ -2008,15 +2008,16 @@ New notes on this topic go at the end of this file.
     - fps mostly 27 to 30.
     - Hitches are clearly fewer. The post-race cinematic camera no longer freezes on cuts.
 
-- **First-race pipeline list at the first start** (2026-12-14, removed the same day).
-  - The list file `config/shaders/4D530910.fbo.vk.signs.xpso` held 282 specialized pipeline
-    descriptions captured on the Switch. It is out of the port until its data check is done.
-    The file is not in the tree. The loader code stays.
+- **First-race pipeline list at the first start** (2026-12-14).
+  - `config/shaders/4D530910.fbo.vk.signs.xpso` holds 282 specialized pipeline descriptions
+    captured on the Switch. It holds descriptions only. It has no game ucode.
   - At the first start, `PrecreateShippedPipelines` writes the list into the shader storage
     before the SDK reads it. The setup takes 283 ms. Later starts find the list applied and
     skip the setup.
   - Linux, Switch-style texture-sign specialization, empty cache: the pipelines compiled
     during the first race went from 56 to 1.
+  - Packaging: the Switch build does not pack `config/shaders` yet. Place it at
+    `/switch/fm4/config/shaders`, beside the NRO. The release zip must include it.
 
 - **Slow-frame log, and a non-blocking log sink on Switch** (2026-12-14).
   - On Switch, each log line ran `fwrite` and `fflush` on the game thread. The file sink now

@@ -19,8 +19,8 @@ Open items (details in the topic files):
 - Frame rate in the menus and in the cockpit view is below the native rate ([performance.md](performance.md)).
 - Heap headroom on the 4 GB console: the lazy XMA state and the NVK cache cap are in. The console check of the combined
   build (projected 340-355 MB after a 2-lap Nordschleife, goal about 400 MB) is pending ([memory.md](memory.md)).
-- The texture reuse is checked on the console. The shipped shader list is checked on Linux only (performance.md,
-  2026-12-14). The release zip must include `config/shaders` at `/switch/fm4/config/shaders`. The NRO build does not pack it yet.
+- The texture reuse is checked on the console. The first-race pipeline list is out of the port until its data check
+  is done (performance.md, 2026-12-14).
 - The ZCULL work of the shader/GPU work is not merged yet. `nvk_zcull_load` is an inert cvar for now.
 - Some audio streams (music) can still drag. Several Horizon performance features of masseffect-nx are not ported ([build.md](build.md)).
 - The console showed intermittent Atmosphère panics at guest start ([stability.md](stability.md)).

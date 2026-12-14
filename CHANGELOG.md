@@ -5,8 +5,8 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 
 ## 0.1.4 - 2026-12-14
 
-Fifth source-only release. It ships no binaries, no game data and no generated game code. The shader list holds
-pipeline descriptions only, no shader code.
+Fifth source-only release. It ships no binaries, no game data and no generated game code. The shipped pipeline list
+is not part of this release. Its data check is pending.
 
 - VFS: a host file's size grows with each write. On Switch, `stat()` gives no fresh size for a file open for
   writing, so the car thumbnail stayed empty after a repaint. The new `HostPathEntry::ExtendSize` fixes it. On the
@@ -15,11 +15,8 @@ pipeline descriptions only, no shader code.
 - Texture cache: a reload is skipped when the guest bytes did not change. Most race reloads load the same
   texture with the same bytes. On the console, 78 % of the texture loads in an 8-car race were skipped, and
   fewer hitches show. The app turns the reuse on by default (`texture_cache_content_reuse`). The SDK default is off.
-- Shader cache: the first start writes the shipped first-race pipeline list
-  (`config/shaders/4D530910.fbo.vk.signs.xpso`, 282 pipelines). On Linux, the first race compiles 1 pipeline
-  instead of 56. The setup takes 283 ms at the first start.
-- Packaging: the release zip must include `config/shaders`. Put it at `/switch/fm4/config/shaders`, beside the NRO.
-  The NRO build does not pack it yet.
+- Shader cache: the first-race pipeline list (282 pipelines) is removed from the port until its data check is done.
+  The first race compiles its pipelines as before.
 - Log sink on Switch: file log lines go through a lock-free ring and a writer thread. A log line no longer
   writes to the SD card on the game thread.
 - Slow-frame log: a slow frame reports the pipelines created on the draw path, the texture loads with their MB
@@ -32,7 +29,7 @@ pipeline descriptions only, no shader code.
 - Vertex and index upload prefetch (`vulkan_upload_prefetch`), off by default. It did not gain on console 2: the
   median GPU frame was 33.4 ms with it and 33.7 ms without it.
 - Switch sampler: a "longest hitch" section with the per-thread stacks of the longest hitch, when it is 500 ms or more.
-- Patches regenerated: shiftglue-sdk `c564d69` (base `d16189f`), fm4-static-recomp `a423d66` (base `160ef51`).
+- Patches regenerated: shiftglue-sdk `c564d69` (base `d16189f`), fm4-static-recomp `3a916f6` (base `160ef51`).
 
 ## 0.1.3 - 2026-12-13
 

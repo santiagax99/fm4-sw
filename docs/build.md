@@ -104,7 +104,6 @@ a 39-bit address space. Applet mode from the album is too small):
 ```
 sdmc:/switch/fm4/fm4_static_recomp.nro
 sdmc:/switch/fm4/game/        the extracted Disc 1 (default.xex, Media/, ...: 4065 files, 7.6 GB)
-sdmc:/switch/fm4/config/shaders/  the shipped first-race pipeline list (4D530910.fbo.vk.signs.xpso)
 sdmc:/switch/fm4/user/        created by the game: saves, settings, shader cache
 ```
 

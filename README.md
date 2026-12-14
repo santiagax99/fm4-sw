@@ -136,8 +136,7 @@ Both main patches apply with `git apply` on exactly those SDK and FM4 revisions.
    the NRO builds in one go).
 6. Build the NRO: `tools/fm4-switch-build.sh`.
 7. On the SD card: `sdmc:/switch/fm4/fm4_static_recomp.nro` and the extracted disc in
-   `sdmc:/switch/fm4/game/`, and the shader list in `sdmc:/switch/fm4/config/shaders/`. Launch hbmenu by holding
-   **R** over a game (title takeover).
+   `sdmc:/switch/fm4/game/`. Launch hbmenu by holding **R** over a game (title takeover).
    Applet mode from the album has too little memory.
 
 Details, pitfalls and the reasons behind each choice are in [docs/build.md](docs/build.md) and

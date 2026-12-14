@@ -131327,7 +131327,7 @@ index a690876..8bc0fb1 100644
    if (start > kBufferSize || destination.size() > kBufferSize - start) return false;
    if (destination.empty()) return true;
 diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
-index b13ba72..498ec67 100644
+index b13ba72..c4e6117 100644
 --- a/src/graphics/util/draw.cpp
 +++ b/src/graphics/util/draw.cpp
 @@ -13,6 +13,8 @@
@@ -131339,7 +131339,7 @@ index b13ba72..498ec67 100644
  
  #include <rex/assert.h>
  #include <rex/cvar.h>
-@@ -42,8 +44,102 @@ REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU"
+@@ -42,8 +44,103 @@ REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU"
  //     "is necessary for certain games to display the scene graphics).",
  //     "GPU");
  
@@ -131393,8 +131393,9 @@ index b13ba72..498ec67 100644
 +    } else {
 +      *it = frame;
 +    }
-+  } else if (it != shrunk_frames.end() && x1 > width) {
-+    // A full-size picture there again (such as a screen drawn before the smaller frame).
++  } else if (it != shrunk_frames.end() && x1 >= frame_width) {
++    // A full-size picture there again (such as a screen drawn before the smaller frame, or the
++    // menus at the widest size, where x1 equals width and the old `x1 > width` kept the entry).
 +    shrunk_frames.erase(it);
 +  }
 +  uint32_t min_width = 0;
@@ -131442,7 +131443,7 @@ index b13ba72..498ec67 100644
  void LogResolveFailureState(const RegisterFile& regs, const memory::Memory& memory) {
    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
    if (logged.test_and_set(std::memory_order_relaxed)) {
-@@ -934,13 +1030,23 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+@@ -934,13 +1031,23 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
    // assumed to be the largest resolvable size).
    int32_t surface_pitch_aligned =
        int32_t(rb_surface_info.surface_pitch & ~uint32_t(xenos::kResolveAlignmentPixels - 1));
@@ -131468,7 +131469,7 @@ index b13ba72..498ec67 100644
  
    // Clamp the height to a sane value (to make sure it can fit in the packed
    // shader constant).
-@@ -1085,6 +1191,7 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+@@ -1085,6 +1192,7 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
    info_out.copy_dest_base = copy_dest_base_adjusted;
    info_out.copy_dest_extent_start = copy_dest_extent_start;
    info_out.copy_dest_extent_length = copy_dest_extent_end - copy_dest_extent_start;

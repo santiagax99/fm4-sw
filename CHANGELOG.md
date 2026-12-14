@@ -8,7 +8,10 @@ Releases come first. The daily log follows. Details and per-run numbers are in
 - Vulkan: no VMA memory budget queries on Switch. NVK computes the budget with `mallinfo()`, which walks the whole heap,
   and VMA asked for it every 30 allocations. On console 2 (Quick Race, one run each), race slow frames went from 166
   to 119, and lost time from 9.9 s to 7.7 s. The texture cache budget is unchanged.
-- Patches regenerated: shiftglue-sdk `c0629ee` (base `d16189f`).
+- Frame resolves: a resolve that fills its surface pitch now clears the shrunk-frame entry. The race ran at 960x540
+  and the menus at 1280x720. The fetch used 960x540 for the menus, so they appeared zoomed by 1.333. Checked on the Linux
+  reference build: the old build shows the zoom, the fixed build does not. Not yet checked on the console.
+- Patches regenerated: shiftglue-sdk `8dca2be` (base `d16189f`).
 
 ## 0.1.4 - 2026-12-14
 

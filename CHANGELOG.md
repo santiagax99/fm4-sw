@@ -17,7 +17,13 @@ Releases come first. The daily log follows. Details and per-run numbers are in
   instead of 56. The setup takes 283 ms at the first start.
 - Packaging: the release zip must include `config/shaders`. Put it at `/switch/fm4/config/shaders`, beside the NRO.
   The NRO build does not pack it yet.
-- Patches regenerated: shiftglue-sdk `6c4e182` (base `d16189f`), fm4-static-recomp `a423d66` (base `160ef51`).
+- Log sink on Switch: file log lines go through a lock-free ring and a writer thread. A log line no longer
+  writes to the SD card on the game thread.
+- Slow-frame log: a slow frame reports the pipelines created on the draw path, the texture loads with their MB
+  and GPU time, and the skipped texture reloads.
+- Console 2, 12-car race: the median GPU frame went from 38.0 ms to 33.7 ms. The console config had overridden the
+  built-in Switch transfer skip list. The config no longer does. This was a config change only.
+- Patches regenerated: shiftglue-sdk `d8d42dc` (base `d16189f`), fm4-static-recomp `a423d66` (base `160ef51`).
 
 ## 0.1.3 - 2026-12-13
 

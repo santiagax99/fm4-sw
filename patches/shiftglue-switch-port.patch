@@ -645,7 +645,7 @@ index 7d4e366..4489329 100644
  
  // Import kernel content types for STFS structures
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index b03a8b7..1d71dd9 100644
+index b03a8b7..147ffe7 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -327,6 +327,19 @@ class TextureCache {
@@ -743,7 +743,7 @@ index b03a8b7..1d71dd9 100644
    std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
    // The same textures by base address.
    std::multimap<uint32_t, Texture*> textures_by_base_;
-@@ -833,7 +879,24 @@ class TextureCache {
+@@ -833,7 +879,32 @@ class TextureCache {
  
    uint64_t textures_total_host_memory_usage_ = 0;
  
@@ -756,12 +756,20 @@ index b03a8b7..1d71dd9 100644
 +    uint64_t repeats = 0, repeat_bytes = 0, repeat_other_address = 0, repeat_same_address = 0;
 +    uint64_t reused = 0, reused_bytes = 0;
 +    uint64_t skipped = 0, skipped_bytes = 0;
-+    uint64_t gpu_loads = 0, gpu_load_bytes = 0;
++    uint64_t gpu_loads = 0, gpu_load_bytes = 0, gpu_load_ns = 0;
 +    uint64_t dead_destroyed = 0, dead_destroyed_bytes = 0;
 +  } content_stats_;
 +  uint64_t dead_scan_ms_ = 0;
 +
   public:
++  // Cumulative load counters (fh1_slow_frame_log takes per-frame deltas).
++  struct LoadCounters {
++    uint64_t gpu_loads, gpu_load_bytes, gpu_load_ns, skipped, skipped_bytes;
++  };
++  LoadCounters load_counters() const {
++    return {content_stats_.gpu_loads, content_stats_.gpu_load_bytes, content_stats_.gpu_load_ns,
++            content_stats_.skipped, content_stats_.skipped_bytes};
++  }
 +  // One log line with the content statistics and the textures invalidated and
 +  // not reloaded (dead); the GPU thread, with the periodic memory log.
 +  void LogContentStats();
@@ -822,10 +830,25 @@ index 0f68a0b..fbb0fe1 100644
 +
  }  // namespace rex::graphics::draw_util
 diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
-index 09628a8..cd3c7cf 100644
+index 09628a8..110fa49 100644
 --- a/include/rex/graphics/vulkan/command_processor.h
 +++ b/include/rex/graphics/vulkan/command_processor.h
-@@ -963,6 +963,9 @@ class VulkanCommandProcessor : public CommandProcessor {
+@@ -250,7 +250,14 @@ class VulkanCommandProcessor : public CommandProcessor {
+     // Memexport readbacks that waited for the queue instead of reading the
+     // previous copy.
+     uint64_t memexport_full_readbacks = 0;
++    // Graphics pipelines created synchronously on the draw path.
++    uint64_t pipelines_created = 0;
++    uint64_t pipeline_create_ns = 0;
+   };
++  void Fh1NotePipelineCreated(uint64_t ns) {
++    ++fh1_frame_waits_.pipelines_created;
++    fh1_frame_waits_.pipeline_create_ns += ns;
++  }
+   Fh1FrameWaits TakeFh1FrameWaits() { return std::exchange(fh1_frame_waits_, {}); }
+   // Why each FH1 rendering began (AP-7.4: a tiler stores and reloads the
+   // attachments at every rendering boundary): barriers between draws to the
+@@ -963,6 +970,9 @@ class VulkanCommandProcessor : public CommandProcessor {
  
    std::vector<CommandBuffer> command_buffers_writable_;
    std::deque<std::pair<uint64_t, CommandBuffer>> command_buffers_submitted_;
@@ -848,7 +871,7 @@ index 480aded..ec9112e 100644
    // render_pass_begin->pNext of all barriers must be null.
    void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
 diff --git a/include/rex/graphics/vulkan/fh1_native_executor.h b/include/rex/graphics/vulkan/fh1_native_executor.h
-index 9507101..2e0c57b 100644
+index 9507101..82af076 100644
 --- a/include/rex/graphics/vulkan/fh1_native_executor.h
 +++ b/include/rex/graphics/vulkan/fh1_native_executor.h
 @@ -707,6 +707,15 @@ class Fh1NativeExecutor {
@@ -885,6 +908,27 @@ index 9507101..2e0c57b 100644
      // Drains that found the frame's queries unavailable.
      uint32_t retries = 0;
      // Phase, first query, last query.
+@@ -1036,6 +1049,7 @@ class Fh1NativeExecutor {
+   RecentMedian slow_gpu_frames_;
+   uint64_t slow_frame_draws_ = 0;
+   uint64_t slow_frame_resolves_ = 0;
++  TextureCache::LoadCounters slow_frame_tex_{};
+   std::unordered_map<const char*, uint64_t> slow_frame_stats_;
+   std::string slow_frame_previous_;
+ };
+diff --git a/include/rex/graphics/vulkan/pipeline_cache.h b/include/rex/graphics/vulkan/pipeline_cache.h
+index 00f6339..df1078b 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache.h
++++ b/include/rex/graphics/vulkan/pipeline_cache.h
+@@ -420,6 +420,8 @@ class VulkanPipelineCache {
+   // vulkan_pipeline_statistics: logs the driver's statistics for a pipeline.
+   void LogPipelineStatistics(VkPipeline pipeline,
+                              const PipelineCreationArguments& creation_arguments);
++  // Draw-path creation, counted for fh1_slow_frame_log.
++  bool EnsurePipelineCreatedOnDraw(const PipelineCreationArguments& creation_arguments);
+   bool EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
+                              VkShaderModule fragment_shader_override = VK_NULL_HANDLE);
+   void CreationThread(size_t thread_index);
 diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
 index c425beb..967b74c 100644
 --- a/include/rex/graphics/vulkan/texture_cache.h
@@ -3229,10 +3273,18 @@ index 17f1b58..80bf85c 100644
  // As with normal Microsoft, there are like twelve different ways to access
  // the audio APIs. Early games use XMA*() methods almost exclusively to touch
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
-index 1faae6f..3d3ec91 100644
+index 1faae6f..1e4e22c 100644
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
-@@ -58,6 +58,32 @@ if(WIN32)
+@@ -12,6 +12,7 @@ add_library(rexcore OBJECT
+     filesystem.cpp
+     filesystem_wildcard.cpp
+     hash.cpp
++    log_nonblocking.cpp
+     logging.cpp
+     memory.cpp
+     mutex.cpp
+@@ -58,6 +59,32 @@ if(WIN32)
          threading_win.cpp
      )
      target_compile_definitions(rexcore PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -3265,7 +3317,7 @@ index 1faae6f..3d3ec91 100644
  elseif(UNIX)
      # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
      # is selected inside them with #if defined(__APPLE__).
-@@ -143,8 +169,12 @@ if(REXGLUE_ENABLE_TRACY)
+@@ -143,8 +170,12 @@ if(REXGLUE_ENABLE_TRACY)
          $<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PROFILING>)
  endif()
  
@@ -7135,6 +7187,64 @@ index 0000000..10a95a5
 +};
 +
 +}  // namespace rex::log_nb
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index 7944b14..f6aee2a 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -31,6 +31,8 @@
+ #include <rex/platform.h>
+ #include <rex/platform/env.h>
+ 
++#include "log_nonblocking.h"
++
+ #if REX_PLATFORM_WIN32
+ #include <share.h>
+ 
+@@ -328,9 +330,21 @@ void InitLogging(const LogConfig& config) {
+     resolved_path = NextSequentialLogPath(log_dir, config.app_name);
+   }
+   if (!resolved_path.empty()) {
+-    auto sink = CreateRotatingFileSink(
+-        resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
+-        static_cast<size_t>(REXCVAR_GET(log_max_files)));
++    const size_t max_bytes = static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024;
++    const size_t max_files = static_cast<size_t>(REXCVAR_GET(log_max_files));
++    spdlog::sink_ptr sink;
++#if REX_PLATFORM_SWITCH
++    // Synchronous SD writes on the logging thread hitch the render threads: use the ring + writer thread.
++    {
++      rex::log_nb::NonblockingFileSinkOptions opts;
++      opts.path = resolved_path.string();
++      opts.max_file_bytes = max_bytes;
++      opts.max_files = max_files;
++      sink = rex::log_nb::CreateNonblockingFileSink(opts);
++    }
++#endif
++    if (!sink)
++      sink = CreateRotatingFileSink(resolved_path, max_bytes, max_files);
+     sink->set_level(spdlog::level::trace);
+     sink->set_pattern(config.file_pattern);
+     g_file_sink = sink;
+@@ -379,6 +393,9 @@ void ShutdownLogging() {
+   for (auto& entry : g_registry)
+     if (entry.logger)
+       entry.logger->flush();
++#if REX_PLATFORM_SWITCH
++  rex::log_nb::DrainNonblockingFileSink();
++#endif
+ 
+   spdlog::shutdown();
+   g_registry.clear();
+@@ -395,6 +412,9 @@ void FlushLogging() {
+   for (auto& entry : g_registry)
+     if (entry.logger)
+       entry.logger->flush();
++#if REX_PLATFORM_SWITCH
++  rex::log_nb::DrainNonblockingFileSink();
++#endif
+ }
+ 
+ LogCategoryId RegisterLogCategory(const char* name) {
 diff --git a/src/core/mapped_memory_switch.cpp b/src/core/mapped_memory_switch.cpp
 new file mode 100644
 index 0000000..207a7c3
@@ -12897,7 +13007,7 @@ index 611b10c..0d4c61f 100644
      perf::TraceCriticalPath(
          "guest_vblank_dispatch",
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index c248ec0..95165f1 100644
+index c248ec0..bde34c1 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -16,6 +16,8 @@
@@ -13200,7 +13310,17 @@ index c248ec0..95165f1 100644
    pending_load_out.texture = &texture;
    pending_load_out.load_base = base_outdated;
    pending_load_out.load_mips = mips_outdated;
-@@ -783,8 +990,19 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+@@ -770,6 +977,9 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+                          std::chrono::steady_clock::now() - load_start)
+                          .count());
+   }
++  content_stats_.gpu_load_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                    std::chrono::steady_clock::now() - load_start)
++                                    .count();
+   loading_resolve_sourced_ = false;
+   if (!loaded) {
+     return retry();
+@@ -783,8 +993,19 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
  
    // Only clear loaded ranges whose watches survived the entire upload. A write
    // during RequestRanges or the backend load must remain dirty for the next draw.
@@ -13222,7 +13342,7 @@ index c248ec0..95165f1 100644
    texture.LogAction("Loaded");
  
    return true;
-@@ -1123,7 +1341,11 @@ TextureCache::Texture::~Texture() {
+@@ -1123,7 +1344,11 @@ TextureCache::Texture::~Texture() {
    if (base_watch_handle_) {
      texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
    }
@@ -13235,7 +13355,7 @@ index c248ec0..95165f1 100644
  
    if (in_usage_list_) {
      if (used_previous_) {
-@@ -1173,6 +1395,9 @@ void TextureCache::Texture::CompleteLoad(
+@@ -1173,6 +1398,9 @@ void TextureCache::Texture::CompleteLoad(
      loaded = true;
    }
    if (loaded) {
@@ -13245,7 +13365,7 @@ index c248ec0..95165f1 100644
      payload_generation_.fetch_add(1, std::memory_order_release);
    }
    if (REXCVAR_GET(fh1_texture_reload_probe)) {
-@@ -1185,6 +1410,25 @@ void TextureCache::Texture::CompleteLoad(
+@@ -1185,6 +1413,25 @@ void TextureCache::Texture::CompleteLoad(
    }
  }
  
@@ -13271,7 +13391,7 @@ index c248ec0..95165f1 100644
  void TextureCache::Texture::MarkAsUsed() {
    if (!in_usage_list_) {
      return;
-@@ -1257,6 +1501,7 @@ void TextureCache::Texture::WatchCallback(
+@@ -1257,6 +1504,7 @@ void TextureCache::Texture::WatchCallback(
      const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip,
      bool invalidated_by_gpu) {
    const uint32_t bit = is_mip ? kOutdatedBitMips : kOutdatedBitBase;
@@ -13279,7 +13399,7 @@ index c248ec0..95165f1 100644
    if (is_mip) {
      assert_not_zero(GetGuestMipsSize());
      mips_outdated_ = true;
-@@ -1534,6 +1779,9 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
+@@ -1534,6 +1782,9 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
      // No texture data at all.
      return;
    }
@@ -13289,7 +13409,7 @@ index c248ec0..95165f1 100644
    if (fetch.dimension == xenos::DataDimension::k1D) {
      bool is_invalid_1d = false;
      // TODO(Triang3l): Support long 1D textures.
-@@ -1871,7 +2119,7 @@ REXCVAR_DEFINE_BOOL(fh1_resolve_bounded_image_writes, true, "GPU",
+@@ -1871,7 +2122,7 @@ REXCVAR_DEFINE_BOOL(fh1_resolve_bounded_image_writes, true, "GPU",
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
  REXCVAR_DEFINE_BOOL(fh1_trace_direct_resolves, false, "GPU",
                      "Diagnostics: count why textures over a resolve's destination are not "
@@ -13298,7 +13418,7 @@ index c248ec0..95165f1 100644
      .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
  
  void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_start,
-@@ -1899,13 +2147,27 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
+@@ -1899,13 +2150,27 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
        if (!trace) return;
        ++reasons[out.empty() ? "result none" : out.size() == 1 ? "result one" : "result several"];
        if (out.empty() && !misses.empty()) ++reasons["miss" + misses];
@@ -13327,7 +13447,7 @@ index c248ec0..95165f1 100644
    if (trace) {
      // Every texture overlapping the extent, and why it does not qualify.
      for (const auto& [base, texture_ptr] : textures_by_base_) {
-@@ -1918,9 +2180,8 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
+@@ -1918,9 +2183,8 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
        const char* reason =
            key.format != format ? "format"
            : !key.tiled ? "linear"
@@ -13339,7 +13459,7 @@ index c248ec0..95165f1 100644
            : layout.packed_level == 0 ? "packed"
            : bool(key.scaled_resolve) != scaled ? "scaled"
            : texture.outdated_mask() ? "outdated"
-@@ -1955,38 +2216,74 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
+@@ -1955,38 +2219,74 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
      Texture& texture = *it->second;
      const TextureKey& key = texture.key();
      const texture_util::TextureGuestLayout& layout = texture.guest_layout();
@@ -13430,7 +13550,7 @@ index c248ec0..95165f1 100644
    }
  }
  
-@@ -1994,8 +2291,9 @@ void TextureCache::CompleteDirectResolve(const std::vector<DirectResolveTarget>&
+@@ -1994,8 +2294,9 @@ void TextureCache::CompleteDirectResolve(const std::vector<DirectResolveTarget>&
    auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
    for (const DirectResolveTarget& target : targets) {
      Texture& texture = *target.texture;
@@ -132056,7 +132176,7 @@ index ebccf09..5a61a7d 100644
        ++gpu_frames_;
        if (slow_frame_log_) LogSlowGpuFrame(slot.frame, frame_ticks);
 diff --git a/src/graphics/vulkan/fm4_native_executor.cpp b/src/graphics/vulkan/fm4_native_executor.cpp
-index c3ce06f..1eff843 100644
+index c3ce06f..4142752 100644
 --- a/src/graphics/vulkan/fm4_native_executor.cpp
 +++ b/src/graphics/vulkan/fm4_native_executor.cpp
 @@ -94,6 +94,9 @@ REXCVAR_DEFINE_BOOL(fh1_resolve_dump_hold, false, "GPU",
@@ -132120,8 +132240,28 @@ index c3ce06f..1eff843 100644
    }
  }
  
+@@ -678,11 +714,17 @@ void Fh1NativeExecutor::LogSlowFrame() {
+       seen = count;
+     }
+   }
++  const auto tex = command_processor_.texture_cache().load_counters();
++  const auto tex_prev = std::exchange(slow_frame_tex_, tex);
+   const std::string summary = fmt::format(
+-      "draws {} resolves {} fence_wait {:.1f} ms drains {} ({:.1f} ms) memexport {} (full {}){}",
++      "draws {} resolves {} fence_wait {:.1f} ms drains {} ({:.1f} ms) memexport {} (full {}) "
++      "pipelines {} ({:.1f} ms) tex_loads {} ({} MB, {:.1f} ms) tex_skipped {} ({} MB){}",
+       draws_ - slow_frame_draws_, resolves_ - slow_frame_resolves_, waits.fence_wait_ns / 1e6,
+       waits.drains, waits.drain_wait_ns / 1e6, waits.memexport_readbacks,
+-      waits.memexport_full_readbacks, stats);
++      waits.memexport_full_readbacks, waits.pipelines_created, waits.pipeline_create_ns / 1e6,
++      tex.gpu_loads - tex_prev.gpu_loads, (tex.gpu_load_bytes - tex_prev.gpu_load_bytes) >> 20,
++      (tex.gpu_load_ns - tex_prev.gpu_load_ns) / 1e6, tex.skipped - tex_prev.skipped,
++      (tex.skipped_bytes - tex_prev.skipped_bytes) >> 20, stats);
+   slow_frame_draws_ = draws_;
+   slow_frame_resolves_ = resolves_;
+   if (ms > 0.0f) {
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
-index c3afd1a..ef0c6e6 100644
+index c3afd1a..094fdd9 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp
 +++ b/src/graphics/vulkan/pipeline_cache.cpp
 @@ -76,10 +76,24 @@ REXCVAR_DEFINE_STRING(vulkan_pipeline_ir_dump_dir, "", "GPU/Vulkan",
@@ -132222,7 +132362,42 @@ index c3afd1a..ef0c6e6 100644
    // Create the pipelines.
    std::vector<PipelineDescription> pipeline_descriptions;
    pipeline_descriptions.reserve(pipeline_stored_descriptions.size() +
-@@ -4717,6 +4763,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+@@ -1774,7 +1820,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+           creation_queue_.push(creation_arguments);
+         }
+         creation_request_cond_.notify_one();
+-      } else if (!EnsurePipelineCreated(creation_arguments)) {
++      } else if (!EnsurePipelineCreatedOnDraw(creation_arguments)) {
+         specialized_pipelines_.erase(entry);
+         return false;
+       }
+@@ -1850,7 +1896,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     if (found_pipeline == VK_NULL_HANDLE) {
+       PipelineCreationArguments creation_arguments;
+       if (!TryGetPipelineCreationArgumentsForDescription(description, &*it, creation_arguments) ||
+-          !EnsurePipelineCreated(creation_arguments)) {
++          !EnsurePipelineCreatedOnDraw(creation_arguments)) {
+         return false;
+       }
+       found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
+@@ -4128,6 +4174,16 @@ void VulkanPipelineCache::LogPipelineStatistics(
+   }
+ }
+ 
++bool VulkanPipelineCache::EnsurePipelineCreatedOnDraw(
++    const PipelineCreationArguments& creation_arguments) {
++  const auto start = std::chrono::steady_clock::now();
++  const bool created = EnsurePipelineCreated(creation_arguments);
++  command_processor_.Fh1NotePipelineCreated(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                                std::chrono::steady_clock::now() - start)
++                                                .count());
++  return created;
++}
++
+ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
+                                                 VkShaderModule fragment_shader_override) {
+   VkPipeline existing_pipeline =
+@@ -4717,6 +4773,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
  }
  
  void VulkanPipelineCache::CreationThread(size_t thread_index) {
@@ -132235,7 +132410,7 @@ index c3afd1a..ef0c6e6 100644
    while (true) {
      PipelineCreationArguments creation_arguments;
      bool background;
-@@ -4840,6 +4892,9 @@ void VulkanPipelineCache::ProcessDeferredPipelineDestructions(bool force_all) {
+@@ -4840,6 +4902,9 @@ void VulkanPipelineCache::ProcessDeferredPipelineDestructions(bool force_all) {
  }
  
  void VulkanPipelineCache::StorageWriteThread() {

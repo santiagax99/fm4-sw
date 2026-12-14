@@ -2018,3 +2018,15 @@ New notes on this topic go at the end of this file.
     during the first race went from 56 to 1.
   - Packaging: the Switch build does not pack `config/shaders` yet. Place it at
     `/switch/fm4/config/shaders`, beside the NRO. The release zip must include it.
+
+- **Slow-frame log, and a non-blocking log sink on Switch** (2026-12-14).
+  - On Switch, each log line ran `fwrite` and `fflush` on the game thread. The file sink now
+    puts the lines in a lock-free ring. A writer thread drains the ring every 250 ms. The
+    shutdown and flush calls drain the ring first.
+  - The slow-frame log reports three more things for each slow frame:
+    - the pipelines created on the draw path, with their count and time,
+    - the texture loads, with their count, MB and GPU load time,
+    - the skipped texture reloads, with their count and MB.
+  - Console 2, 12-car race: the median GPU frame went from 38.0 ms to 33.7 ms. The change came
+    from the console config. The config had overridden the built-in Switch transfer skip list.
+    The config no longer does. No code changed.

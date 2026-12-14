@@ -3,7 +3,10 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
-## Unreleased
+## 0.1.4 - 2026-12-14
+
+Fifth source-only release. It ships no binaries, no game data and no generated game code. The shader list holds
+pipeline descriptions only, no shader code.
 
 - VFS: a host file's size grows with each write. On Switch, `stat()` gives no fresh size for a file open for
   writing, so the car thumbnail stayed empty after a repaint. The new `HostPathEntry::ExtendSize` fixes it. On the

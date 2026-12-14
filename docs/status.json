@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-13",
+  "updated": "2026-12-14",
   "project": "fm4-switch",
   "console_results": {
     "resolution": "960x540",
@@ -20,12 +20,12 @@
     "shiftglue-sdk": {
       "base": "d16189f",
       "patched_with": "patches/shiftglue-switch-port.patch",
-      "port_head": "8d9615a"
+      "port_head": "6c4e182"
     },
     "fm4-static-recomp": {
       "base": "160ef51",
       "patched_with": "patches/fm4-static-recomp-switch.patch",
-      "port_head": "26d33c3"
+      "port_head": "a423d66"
     },
     "masseffect-nx": {
       "base": "650e14e"

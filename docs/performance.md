@@ -1986,3 +1986,35 @@ New notes on this topic go at the end of this file.
     The car ground shadows look the same as before.
   - Expected console gain: up to 1.09 ms a frame (the cost of those loads). Not measured on the
     console yet.
+
+- **Texture reloads: skip the ones whose bytes did not change** (2026-12-14).
+  - Most reloads in a race load the same texture from the same address. The bytes do not
+    change. A guest write elsewhere on the same 4 KB pages fires the watch, so the cache
+    reloads the texture anyway.
+  - SDK change: `SharedMemory::HashCpuRange` hashes the guest bytes. A reload whose hash
+    matches the cached entry is skipped. With `texture_cache_content_reuse` on, the GPU copies
+    the texture from the donor image. It does not untile it again.
+  - New cvars: `texture_cache_content_reuse`, `texture_cache_content_stats` and
+    `texture_cache_free_dead`. The SDK defaults all three to false. The app turns
+    `texture_cache_content_reuse` on.
+  - The command processor logs a line next to "Memory:". It counts the skipped reloads and the
+    GPU untile loads.
+  - Linux, FM4 Alps race (2 min 15 s, cache 256/384 MB): GPU untile loads went from 4972
+    (859 MB) to 2475 (319 MB). Hashing took 155 ms over the race.
+  - Console 2, 8-car race (about 4.4 min), NRO `dd3e4955`:
+    - About 18 200 texture loads. About 14 230 (78 %) were skipped.
+    - About 3 940 loads (281 MB) reached the GPU.
+    - Hashing cost 1.9 s over the race, about 0.2 ms a frame.
+    - fps mostly 27 to 30.
+    - Hitches are clearly fewer. The post-race cinematic camera no longer freezes on cuts.
+
+- **First-race pipeline list at the first start** (2026-12-14).
+  - `config/shaders/4D530910.fbo.vk.signs.xpso` holds 282 specialized pipeline descriptions
+    captured on the Switch. It holds descriptions only. It has no game ucode.
+  - At the first start, `PrecreateShippedPipelines` writes the list into the shader storage
+    before the SDK reads it. The setup takes 283 ms. Later starts find the list applied and
+    skip the setup.
+  - Linux, Switch-style texture-sign specialization, empty cache: the pipelines compiled
+    during the first race went from 56 to 1.
+  - Packaging: the Switch build does not pack `config/shaders` yet. Place it at
+    `/switch/fm4/config/shaders`, beside the NRO. The release zip must include it.

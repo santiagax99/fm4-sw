@@ -9,7 +9,15 @@ Releases come first. The daily log follows. Details and per-run numbers are in
   writing, so the car thumbnail stayed empty after a repaint. The new `HostPathEntry::ExtendSize` fixes it. On the
   console, the MY CARS tile shows after a repaint.
 - Correction to 0.1.3: the car thumbnail fix worked on Linux only. On the console it needs this change.
-- Patches regenerated: shiftglue-sdk `8d9615a` (base `d16189f`).
+- Texture cache: a reload is skipped when the guest bytes did not change. Most race reloads load the same
+  texture with the same bytes. On the console, 78 % of the texture loads in an 8-car race were skipped, and
+  fewer hitches show. The app turns the reuse on by default (`texture_cache_content_reuse`). The SDK default is off.
+- Shader cache: the first start writes the shipped first-race pipeline list
+  (`config/shaders/4D530910.fbo.vk.signs.xpso`, 282 pipelines). On Linux, the first race compiles 1 pipeline
+  instead of 56. The setup takes 283 ms at the first start.
+- Packaging: the release zip must include `config/shaders`. Put it at `/switch/fm4/config/shaders`, beside the NRO.
+  The NRO build does not pack it yet.
+- Patches regenerated: shiftglue-sdk `6c4e182` (base `d16189f`), fm4-static-recomp `a423d66` (base `160ef51`).
 
 ## 0.1.3 - 2026-12-13
 

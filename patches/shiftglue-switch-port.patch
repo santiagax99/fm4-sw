@@ -645,10 +645,52 @@ index 7d4e366..4489329 100644
  
  // Import kernel content types for STFS structures
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index b03a8b7..9041c1e 100644
+index b03a8b7..1d71dd9 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
-@@ -678,6 +678,9 @@ class TextureCache {
+@@ -327,6 +327,19 @@ class TextureCache {
+     void set_fm4_replacement_hash(uint64_t hash) { fm4_replacement_hash_ = hash; }
+     void Fm4MarkOutdated(const std::unique_lock<std::recursive_mutex>& global_lock);
+ 
++    // Content reuse (texture_cache_content_reuse): the hash of the guest bytes
++    // the host image was loaded from (0: unknown, never a donor), registered
++    // while the texture is up to date. Within the global critical region.
++    uint64_t content_hash() const { return content_hash_; }
++    void SetContentHash(const std::unique_lock<std::recursive_mutex>& global_lock, uint64_t hash);
++    void ClearContentHash(const std::unique_lock<std::recursive_mutex>& global_lock);
++    // The hash of the guest content the host image holds, kept while the
++    // texture is outdated (0: unknown). Cleared by any load or GPU write.
++    uint64_t loaded_content_hash() const { return loaded_content_hash_; }
++    void set_loaded_content_hash(uint64_t hash) { loaded_content_hash_ = hash; }
++    // The next texture in the usage queue, from the least recently used.
++    Texture* used_next() const { return used_next_; }
++
+    protected:
+     // If track_usage is false, the texture won't be added to the LRU list.
+     explicit Texture(TextureCache& texture_cache, const TextureKey& key, bool track_usage = true);
+@@ -355,6 +368,8 @@ class TextureCache {
+     bool in_usage_list_;
+     bool force_load_3d_tiling_ = false;
+     uint64_t fm4_replacement_hash_ = 0;
++    uint64_t content_hash_ = 0;
++    uint64_t loaded_content_hash_ = 0;
+ 
+     // These are to be accessed within the global critical region to synchronize
+     // with shared memory.
+@@ -640,6 +655,12 @@ class TextureCache {
+                                          bool /*resolve_sourced*/) {
+     return false;
+   }
++  // Content reuse: makes the destination hold what the donor holds (all levels
++  // and layers) on the GPU, the two having the same key apart from the
++  // addresses. Return false to load from guest memory instead.
++  virtual bool TryCopyTextureFromDonor(Texture& /*destination*/, Texture& /*donor*/) {
++    return false;
++  }
+ 
+   // Writes the texture data (for base, mips or both - but not neither) from the
+   // shared memory or the scaled resolve memory. The shared memory management is
+@@ -678,6 +699,9 @@ class TextureCache {
    struct DirectResolveTarget {
      Texture* texture;
      uint32_t row_offset;
@@ -658,6 +700,106 @@ index b03a8b7..9041c1e 100644
    };
    void FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_start, uint32_t extent_length,
                                  xenos::TextureFormat format, uint32_t pitch_texels,
+@@ -729,6 +753,8 @@ class TextureCache {
+     bool resolve_sourced = false;
+     uint32_t base_rows_first = 0;
+     uint32_t base_rows_end = UINT32_MAX;
++    // Hash of the guest content, to register once the load completes (0: none).
++    uint64_t content_hash = 0;
+   };
+   struct PendingSharedMemoryRange {
+     uint32_t start = 0;
+@@ -741,6 +767,21 @@ class TextureCache {
+ 
+   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
+ 
++  // The key without the addresses of the base and mips, for content matching.
++  static TextureKey ContentKey(TextureKey key);
++  // Removes the texture from the maps and destroys it.
++  void DestroyTexture(Texture* texture);
++  // The XXH3 hash of the guest bytes the texture loads (base and mips) seeded
++  // with its key apart from the addresses; 0 if they cannot be read from guest
++  // memory (written by the GPU, unmapped) or the texture is not eligible.
++  uint64_t ComputeContentHash(const Texture& texture);
++  // A live, up to date texture with this content hash and the same key apart
++  // from the addresses, or nullptr. Within the global critical region.
++  Texture* FindContentDonor(const std::unique_lock<std::recursive_mutex>& global_lock,
++                            const Texture& texture, uint64_t hash) const;
++  // Counts a hashed load for the content statistics.
++  void NoteContentLoad(const Texture& texture, uint64_t hash);
++
+   // Shared memory callback for texture data invalidation.
+   static void WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock,
+                             void* context, void* data, uint64_t argument, bool invalidated_by_gpu);
+@@ -824,6 +865,11 @@ class TextureCache {
+   uint64_t current_submission_index_ = 0;
+   uint64_t current_submission_time_ = 0;
+ 
++  // Content reuse: up to date textures by the hash of their guest content, within
++  // the global critical region (a texture removes itself when it becomes outdated
++  // or is destroyed).
++  std::unordered_map<uint64_t, Texture*> textures_by_content_;
++  // Declared before textures_: textures remove themselves from it when destroyed.
+   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+   // The same textures by base address.
+   std::multimap<uint32_t, Texture*> textures_by_base_;
+@@ -833,7 +879,24 @@ class TextureCache {
+ 
+   uint64_t textures_total_host_memory_usage_ = 0;
+ 
++  // Content statistics (texture_cache_content_stats or reuse): the guest
++  // address of the latest hashed load of each content seen. Capped.
++  std::unordered_map<uint64_t, uint32_t> content_seen_;
++  struct ContentStats {
++    uint64_t loads = 0, load_bytes = 0;
++    uint64_t hashed = 0, hash_time_ns = 0;
++    uint64_t repeats = 0, repeat_bytes = 0, repeat_other_address = 0, repeat_same_address = 0;
++    uint64_t reused = 0, reused_bytes = 0;
++    uint64_t skipped = 0, skipped_bytes = 0;
++    uint64_t gpu_loads = 0, gpu_load_bytes = 0;
++    uint64_t dead_destroyed = 0, dead_destroyed_bytes = 0;
++  } content_stats_;
++  uint64_t dead_scan_ms_ = 0;
++
+  public:
++  // One log line with the content statistics and the textures invalidated and
++  // not reloaded (dead); the GPU thread, with the periodic memory log.
++  void LogContentStats();
+   // Host memory of all cached textures, bounded by texture_cache_memory_limit_*.
+   uint64_t total_host_memory_usage() const { return textures_total_host_memory_usage_; }
+ 
+diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
+index f49af66..83798b6 100644
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -14,6 +14,7 @@
+ #include <array>
+ #include <unordered_map>
+ #include <cstdint>
++#include <functional>
+ #include <mutex>
+ #include <utility>
+ #include <vector>
+@@ -123,6 +124,8 @@ class SharedMemory {
+   // detect writes during/after copy, without requesting a GPU upload.
+   // This neither makes GPU memory resident nor marks its contents valid.
+   bool CopyCpuRange(uint32_t start, std::span<uint8_t> destination);
++  // CopyCpuRange with the XXH3 hash of the range (seeded) in place of the copy.
++  bool HashCpuRange(uint32_t start, size_t length, uint64_t seed, uint64_t& hash_out);
+ 
+   // One-shot CPU snapshot with its own invalidation watch and no GPU upload.
+   // On false, discard destination: invalidation may have occurred after copying.
+@@ -201,6 +204,10 @@ class SharedMemory {
+       const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) = 0;
+ 
+  private:
++  // The common part of CopyCpuRange and HashCpuRange: protects the range, then
++  // calls the reader with the guest bytes under the global lock.
++  bool ReadCpuRange(uint32_t start, size_t length,
++                    const std::function<void(const uint8_t*)>& reader);
+   memory::Memory& memory_;
+ 
+   // Log2 of invalidation granularity (the system page size, but the dependency
 diff --git a/include/rex/graphics/util/draw.h b/include/rex/graphics/util/draw.h
 index 0f68a0b..fbb0fe1 100644
 --- a/include/rex/graphics/util/draw.h
@@ -744,10 +886,27 @@ index 9507101..2e0c57b 100644
      uint32_t retries = 0;
      // Phase, first query, last query.
 diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
-index c425beb..483d8ef 100644
+index c425beb..967b74c 100644
 --- a/include/rex/graphics/vulkan/texture_cache.h
 +++ b/include/rex/graphics/vulkan/texture_cache.h
-@@ -331,6 +331,11 @@ class VulkanTextureCache final : public TextureCache {
+@@ -238,6 +238,7 @@ class VulkanTextureCache final : public TextureCache {
+   bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
+                                              bool load_mips) override;
+   bool LoadTextureDataFromResidentMemoryUntimed(Texture& texture, bool load_base, bool load_mips);
++  bool TryCopyTextureFromDonor(Texture& destination, Texture& donor) override;
+ 
+   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
+ 
+@@ -281,6 +282,8 @@ class VulkanTextureCache final : public TextureCache {
+     enum class Usage {
+       kUndefined,
+       kTransferDestination,
++      // The donor of a content reuse copy.
++      kTransferSource,
+       kGuestShaderSampled,
+       kSwapSampled,
+       // Written by the buffer-to-image copy compute shader.
+@@ -331,6 +334,11 @@ class VulkanTextureCache final : public TextureCache {
      // writing the texture directly (a storage image declared 2D, which a 2D
      // array view does not match).
      VkImageView GetCopyView2D();
@@ -759,7 +918,7 @@ index c425beb..483d8ef 100644
  
      // Texture replacements of another size: draws from a new image (scaled
      // scale_log2 times, or the guest size again with 0). The old image, its
-@@ -398,6 +403,7 @@ class VulkanTextureCache final : public TextureCache {
+@@ -398,6 +406,7 @@ class VulkanTextureCache final : public TextureCache {
      uint32_t copy_words_ = 0;
      VkImageView copy_view_ = VK_NULL_HANDLE;
      VkImageView copy_view_2d_ = VK_NULL_HANDLE;
@@ -767,7 +926,7 @@ index c425beb..483d8ef 100644
  
      Usage usage_ = Usage::kUndefined;
  
-@@ -475,7 +481,15 @@ class VulkanTextureCache final : public TextureCache {
+@@ -475,7 +484,15 @@ class VulkanTextureCache final : public TextureCache {
    // view of single 32-bit words, with the image ready for compute writes and
    // its contents kept, or VK_NULL_HANDLE.
   public:
@@ -12738,10 +12897,19 @@ index 611b10c..0d4c61f 100644
      perf::TraceCriticalPath(
          "guest_vblank_dispatch",
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index c248ec0..fee2e52 100644
+index c248ec0..95165f1 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
-@@ -25,6 +25,7 @@
+@@ -16,6 +16,8 @@
+ #include <cstdint>
+ #include <utility>
+ 
++#include <xxhash.h>
++
+ #include <rex/assert.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/cvar.h>
+@@ -25,6 +27,7 @@
  #include <rex/graphics/pipeline/texture/info.h>
  #include <rex/graphics/pipeline/texture/util.h>
  #include <rex/graphics/register_file.h>
@@ -12749,7 +12917,33 @@ index c248ec0..fee2e52 100644
  #include <rex/graphics/xenos.h>
  #include <rex/logging.h>
  #include <rex/math.h>
-@@ -92,6 +93,13 @@ REXCVAR_DEFINE_BOOL(fh1_debug_skip_resolve_reloads, false, "GPU",
+@@ -76,6 +79,25 @@ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
+                      "Soft texture cache memory limit lifetime (seconds)")
+     .range(1, 3600);
+ 
++REXCVAR_DEFINE_BOOL(texture_cache_content_reuse, false, "GPU",
++                    "Hash the guest data of each texture load, and when a live texture holds "
++                    "the same content (same format, size and layout, at any address), copy it "
++                    "on the GPU instead of untiling the guest memory again")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(texture_cache_content_stats, false, "GPU",
++                    "Hash the guest data of each texture load only to count repeated "
++                    "content, logged with the memory log (costs CPU time)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_BOOL(texture_cache_free_dead, false, "GPU",
++                    "Over the soft memory limit, destroy textures whose guest memory was "
++                    "overwritten and that no draw used for a second before the unused-lifetime "
++                    "order does")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++// A texture invalidated and not used for this long is dead: no draw reloaded it.
++static constexpr uint64_t kDeadTextureAgeMs = 1000;
++static constexpr size_t kContentSeenMax = 1 << 20;
++
+ REXCVAR_DEFINE_BOOL(gpu_3d_to_2d_texture, true, "GPU",
+                     "Sample problematic 3D textures through 2D-compatible wrappers")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -92,6 +114,13 @@ REXCVAR_DEFINE_BOOL(fh1_debug_skip_resolve_reloads, false, "GPU",
                      "Diagnostics: never reload textures from resolved memory (stale images), "
                      "to bound what the remaining reloads cost")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -12763,7 +12957,329 @@ index c248ec0..fee2e52 100644
  REXCVAR_DEFINE_BOOL(fh1_texture_reload_probe, false, "GPU",
                      "Log FH1 texture invalidation ranges and reload attempts")
      .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-@@ -1534,6 +1542,9 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
+@@ -417,6 +446,31 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
+   }
+   const uint64_t usage_before = textures_total_host_memory_usage_;
+   bool destroyed_any = false;
++  // Textures whose guest memory was overwritten and that no draw reloaded go
++  // before the unused-lifetime order, while over the soft limit.
++  if (REXCVAR_GET(texture_cache_free_dead) && current_time >= dead_scan_ms_ + 500 &&
++      ((textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20) > limit_soft_mb) {
++    dead_scan_ms_ = current_time;
++    for (Texture* texture = texture_used_first_; texture != nullptr;) {
++      if (((textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20) <=
++          limit_soft_mb) {
++        break;
++      }
++      Texture* next = texture->used_next();
++      if (texture->outdated_mask() &&
++          texture->last_usage_submission_index() <= completed_submission_index &&
++          texture->last_usage_time() + kDeadTextureAgeMs <= current_time) {
++        if (!destroyed_any) {
++          destroyed_any = true;
++          ResetTextureBindings();
++        }
++        content_stats_.dead_destroyed++;
++        content_stats_.dead_destroyed_bytes += texture->GetHostMemoryUsage();
++        DestroyTexture(texture);
++      }
++      texture = next;
++    }
++  }
+   while (texture_used_first_ != nullptr) {
+     uint64_t total_host_memory_usage_mb =
+         (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
+@@ -440,21 +494,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
+       // any texture has been destroyed.
+       ResetTextureBindings();
+     }
+-    // Remove the texture from the maps and destroy it via its unique_ptr.
+-    for (auto [it, end] = textures_by_base_.equal_range(texture->key().base_page << 12);
+-         it != end; ++it) {
+-      if (it->second == texture) {
+-        textures_by_base_.erase(it);
+-        break;
+-      }
+-    }
+-    auto found_texture_it = textures_.find(texture->key());
+-    assert_true(found_texture_it != textures_.end());
+-    if (found_texture_it != textures_.end()) {
+-      assert_true(found_texture_it->second.get() == texture);
+-      textures_.erase(found_texture_it);
+-      // `texture` is invalid now.
+-    }
++    DestroyTexture(texture);
+   }
+   if (destroyed_any) {
+     if (reducing) {
+@@ -465,6 +505,113 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
+   }
+ }
+ 
++void TextureCache::DestroyTexture(Texture* texture) {
++  // Remove the texture from the maps and destroy it via its unique_ptr.
++  for (auto [it, end] = textures_by_base_.equal_range(texture->key().base_page << 12); it != end;
++       ++it) {
++    if (it->second == texture) {
++      textures_by_base_.erase(it);
++      break;
++    }
++  }
++  auto found_texture_it = textures_.find(texture->key());
++  assert_true(found_texture_it != textures_.end());
++  if (found_texture_it != textures_.end()) {
++    assert_true(found_texture_it->second.get() == texture);
++    textures_.erase(found_texture_it);
++    // `texture` is invalid now.
++  }
++}
++
++TextureCache::TextureKey TextureCache::ContentKey(TextureKey key) {
++  // Only whether there is a base and a mip level, not where they are.
++  key.base_page = key.base_page != 0;
++  key.mip_page = key.mip_page != 0;
++  return key;
++}
++
++uint64_t TextureCache::ComputeContentHash(const Texture& texture) {
++  const TextureKey& key = texture.key();
++  const uint32_t base_size = texture.GetGuestBaseSize();
++  const uint32_t mips_size = texture.GetGuestMipsSize();
++  if (!base_size || key.scaled_resolve) {
++    return 0;
++  }
++  const TextureKey content_key = ContentKey(key);
++  uint64_t hash = XXH3_64bits(&content_key, sizeof(content_key));
++  // Exactly the guest bytes a full load untiles: the base level and the mips.
++  if (!shared_memory().HashCpuRange(key.base_page << 12, base_size, hash, hash)) {
++    return 0;
++  }
++  if (mips_size && !shared_memory().HashCpuRange(key.mip_page << 12, mips_size, hash, hash)) {
++    return 0;
++  }
++  return hash ? hash : 1;
++}
++
++TextureCache::Texture* TextureCache::FindContentDonor(
++    const std::unique_lock<std::recursive_mutex>& global_lock, const Texture& texture,
++    uint64_t hash) const {
++  const auto it = textures_by_content_.find(hash);
++  if (it == textures_by_content_.end()) {
++    return nullptr;
++  }
++  Texture* donor = it->second;
++  // The hash covers the data; the key must match too, so a collision with
++  // another format or layout cannot be reused.
++  if (donor == &texture || donor->outdated_mask() ||
++      ContentKey(donor->key()) != ContentKey(texture.key())) {
++    return nullptr;
++  }
++  return donor;
++}
++
++void TextureCache::NoteContentLoad(const Texture& texture, uint64_t hash) {
++  ++content_stats_.hashed;
++  if (content_seen_.size() >= kContentSeenMax) {
++    content_seen_.clear();
++  }
++  const uint32_t base_page = texture.key().base_page;
++  const auto [it, inserted] = content_seen_.try_emplace(hash, base_page);
++  if (inserted) {
++    return;
++  }
++  ++content_stats_.repeats;
++  content_stats_.repeat_bytes += texture.GetGuestBaseSize() + texture.GetGuestMipsSize();
++  if (it->second == base_page) {
++    ++content_stats_.repeat_same_address;
++  } else {
++    ++content_stats_.repeat_other_address;
++  }
++  it->second = base_page;
++}
++
++void TextureCache::LogContentStats() {
++  const uint64_t now = rex::chrono::Clock::QueryHostUptimeMillis();
++  uint64_t dead = 0, dead_bytes = 0, outdated = 0, outdated_bytes = 0;
++  for (const auto& [key, texture] : textures_) {
++    if (!texture->outdated_mask()) {
++      continue;
++    }
++    ++outdated;
++    outdated_bytes += texture->GetHostMemoryUsage();
++    if (texture->last_usage_time() + kDeadTextureAgeMs <= now) {
++      ++dead;
++      dead_bytes += texture->GetHostMemoryUsage();
++    }
++  }
++  const ContentStats& stats = content_stats_;
++  REXGPU_INFO(
++      "Texture loads: {} ({} MB), hashed {} ({} ms), content repeats {} ({} MB), other address "
++      "{}, same address {}, reused {} ({} MB), dead textures {} ({} MB), outdated {} ({} MB), "
++      "dead freed {} ({} MB), unchanged reloads skipped {} ({} MB), GPU untile loads {} ({} MB)",
++      stats.loads, stats.load_bytes >> 20, stats.hashed, stats.hash_time_ns / 1000000,
++      stats.repeats, stats.repeat_bytes >> 20, stats.repeat_other_address,
++      stats.repeat_same_address, stats.reused, stats.reused_bytes >> 20, dead, dead_bytes >> 20,
++      outdated, outdated_bytes >> 20, stats.dead_destroyed, stats.dead_destroyed_bytes >> 20,
++      stats.skipped, stats.skipped_bytes >> 20, stats.gpu_loads, stats.gpu_load_bytes >> 20);
++}
++
+ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
+   assert_true(new_submission_index > current_submission_index_);
+   current_submission_index_ = new_submission_index;
+@@ -675,6 +822,10 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+         uint32_t(key.endianness), uint32_t(key.mip_max_level),
+         texture.guest_layout().packed_level, uint32_t(key.dimension));
+   }
++  // The image is about to change (or the load fails), so the hash of what it
++  // holds is only good for this call's comparison.
++  const uint64_t previous_loaded_hash = texture.loaded_content_hash();
++  texture.set_loaded_content_hash(0);
+   if (TryLoadTextureDataFromCpu(texture, base_outdated, mips_outdated, resolve_sourced)) {
+     texture.CompleteLoad(global_critical_region_.Acquire(kTextureCacheLockSource), base_outdated,
+                          mips_outdated);
+@@ -682,6 +833,62 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
+     return false;
+   }
+ 
++  ++content_stats_.loads;
++  content_stats_.load_bytes += (base_outdated ? texture.GetGuestBaseSize() : 0) +
++                               (mips_outdated ? texture.GetGuestMipsSize() : 0);
++  // The watches are armed, so a write after the hash outdates the texture
++  // again and its content is never registered. Loads of GPU-written data have no
++  // guest bytes to hash.
++  uint64_t content_hash = 0;
++  const bool content_reuse = REXCVAR_GET(texture_cache_content_reuse);
++  if ((content_reuse || REXCVAR_GET(texture_cache_content_stats)) && !resolve_sourced &&
++      pending_load_out.base_rows_end == UINT32_MAX) {
++    const auto hash_start = std::chrono::steady_clock::now();
++    content_hash = ComputeContentHash(texture);
++    content_stats_.hash_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                       std::chrono::steady_clock::now() - hash_start)
++                                       .count();
++  }
++  if (content_hash) {
++    NoteContentLoad(texture, content_hash);
++    if (content_reuse) {
++      const uint32_t content_bytes = texture.GetGuestBaseSize() + texture.GetGuestMipsSize();
++      // Invalidated, but rewritten with the bytes the image was loaded from. The
++      // watches are armed (above) before the hash, so a later write outdates it.
++      if (content_hash == previous_loaded_hash) {
++        auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
++        texture.CompleteLoad(global_lock, base_outdated, mips_outdated);
++        if (!texture.outdated_mask()) {
++          texture.SetContentHash(global_lock, content_hash);
++          texture.set_loaded_content_hash(content_hash);
++          texture.set_loaded_write_log_count(write_log_count_);
++        }
++        ++content_stats_.skipped;
++        content_stats_.skipped_bytes += content_bytes;
++        texture.LogAction("Unchanged, not reloaded");
++        return false;
++      }
++      Texture* donor;
++      {
++        auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
++        donor = FindContentDonor(global_lock, texture, content_hash);
++      }
++      if (donor && TryCopyTextureFromDonor(texture, *donor)) {
++        auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
++        texture.CompleteLoad(global_lock, base_outdated, mips_outdated);
++        if (!texture.outdated_mask()) {
++          texture.SetContentHash(global_lock, content_hash);
++          texture.set_loaded_content_hash(content_hash);
++        }
++        ++content_stats_.reused;
++        content_stats_.reused_bytes += texture.GetGuestBaseSize() + texture.GetGuestMipsSize();
++        texture.LogAction("Loaded from a texture with the same content");
++        return false;
++      }
++    }
++  }
++
++  pending_load_out.content_hash = content_hash;
+   pending_load_out.texture = &texture;
+   pending_load_out.load_base = base_outdated;
+   pending_load_out.load_mips = mips_outdated;
+@@ -783,8 +990,19 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+ 
+   // Only clear loaded ranges whose watches survived the entire upload. A write
+   // during RequestRanges or the backend load must remain dirty for the next draw.
+-  texture.CompleteLoad(global_critical_region_.Acquire(kTextureCacheLockSource),
+-                       pending_load.load_base, pending_load.load_mips);
++  {
++    auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
++    texture.CompleteLoad(global_lock, pending_load.load_base, pending_load.load_mips);
++    // A write since the hash left the texture outdated; only up to date content
++    // may serve as a donor.
++    if (pending_load.content_hash && !texture.outdated_mask()) {
++      texture.SetContentHash(global_lock, pending_load.content_hash);
++      texture.set_loaded_content_hash(pending_load.content_hash);
++    }
++  }
++  ++content_stats_.gpu_loads;
++  content_stats_.gpu_load_bytes += (pending_load.load_base ? texture.GetGuestBaseSize() : 0) +
++                                   (pending_load.load_mips ? texture.GetGuestMipsSize() : 0);
+   texture.LogAction("Loaded");
+ 
+   return true;
+@@ -1123,7 +1341,11 @@ TextureCache::Texture::~Texture() {
+   if (base_watch_handle_) {
+     texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
+   }
+-  SetBaseOutdatedRows(texture_cache_.global_critical_region_.Acquire(), 0, UINT32_MAX);
++  {
++    auto global_lock = texture_cache_.global_critical_region_.Acquire();
++    ClearContentHash(global_lock);
++    SetBaseOutdatedRows(global_lock, 0, UINT32_MAX);
++  }
+ 
+   if (in_usage_list_) {
+     if (used_previous_) {
+@@ -1173,6 +1395,9 @@ void TextureCache::Texture::CompleteLoad(
+     loaded = true;
+   }
+   if (loaded) {
++    // The image changed; its content is registered again by the loader.
++    ClearContentHash(global_lock);
++    loaded_content_hash_ = 0;
+     payload_generation_.fetch_add(1, std::memory_order_release);
+   }
+   if (REXCVAR_GET(fh1_texture_reload_probe)) {
+@@ -1185,6 +1410,25 @@ void TextureCache::Texture::CompleteLoad(
+   }
+ }
+ 
++void TextureCache::Texture::SetContentHash(const std::unique_lock<std::recursive_mutex>& global_lock,
++                                           uint64_t hash) {
++  ClearContentHash(global_lock);
++  texture_cache_.textures_by_content_[hash] = this;
++  content_hash_ = hash;
++}
++
++void TextureCache::Texture::ClearContentHash(
++    const std::unique_lock<std::recursive_mutex>& global_lock) {
++  if (!content_hash_) {
++    return;
++  }
++  const auto it = texture_cache_.textures_by_content_.find(content_hash_);
++  if (it != texture_cache_.textures_by_content_.end() && it->second == this) {
++    texture_cache_.textures_by_content_.erase(it);
++  }
++  content_hash_ = 0;
++}
++
+ void TextureCache::Texture::MarkAsUsed() {
+   if (!in_usage_list_) {
+     return;
+@@ -1257,6 +1501,7 @@ void TextureCache::Texture::WatchCallback(
+     const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip,
+     bool invalidated_by_gpu) {
+   const uint32_t bit = is_mip ? kOutdatedBitMips : kOutdatedBitBase;
++  ClearContentHash(global_lock);
+   if (is_mip) {
+     assert_not_zero(GetGuestMipsSize());
+     mips_outdated_ = true;
+@@ -1534,6 +1779,9 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
      // No texture data at all.
      return;
    }
@@ -12773,7 +13289,7 @@ index c248ec0..fee2e52 100644
    if (fetch.dimension == xenos::DataDimension::k1D) {
      bool is_invalid_1d = false;
      // TODO(Triang3l): Support long 1D textures.
-@@ -1871,7 +1882,7 @@ REXCVAR_DEFINE_BOOL(fh1_resolve_bounded_image_writes, true, "GPU",
+@@ -1871,7 +2119,7 @@ REXCVAR_DEFINE_BOOL(fh1_resolve_bounded_image_writes, true, "GPU",
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
  REXCVAR_DEFINE_BOOL(fh1_trace_direct_resolves, false, "GPU",
                      "Diagnostics: count why textures over a resolve's destination are not "
@@ -12782,7 +13298,7 @@ index c248ec0..fee2e52 100644
      .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
  
  void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_start,
-@@ -1899,13 +1910,27 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
+@@ -1899,13 +2147,27 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
        if (!trace) return;
        ++reasons[out.empty() ? "result none" : out.size() == 1 ? "result one" : "result several"];
        if (out.empty() && !misses.empty()) ++reasons["miss" + misses];
@@ -12811,7 +13327,7 @@ index c248ec0..fee2e52 100644
    if (trace) {
      // Every texture overlapping the extent, and why it does not qualify.
      for (const auto& [base, texture_ptr] : textures_by_base_) {
-@@ -1918,9 +1943,8 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
+@@ -1918,9 +2180,8 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
        const char* reason =
            key.format != format ? "format"
            : !key.tiled ? "linear"
@@ -12823,7 +13339,7 @@ index c248ec0..fee2e52 100644
            : layout.packed_level == 0 ? "packed"
            : bool(key.scaled_resolve) != scaled ? "scaled"
            : texture.outdated_mask() ? "outdated"
-@@ -1955,38 +1979,74 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
+@@ -1955,38 +2216,74 @@ void TextureCache::FindDirectResolveTargets(uint32_t dest_base, uint32_t extent_
      Texture& texture = *it->second;
      const TextureKey& key = texture.key();
      const texture_util::TextureGuestLayout& layout = texture.guest_layout();
@@ -12914,7 +13430,7 @@ index c248ec0..fee2e52 100644
    }
  }
  
-@@ -1994,8 +2054,9 @@ void TextureCache::CompleteDirectResolve(const std::vector<DirectResolveTarget>&
+@@ -1994,8 +2291,9 @@ void TextureCache::CompleteDirectResolve(const std::vector<DirectResolveTarget>&
    auto global_lock = global_critical_region_.Acquire(kTextureCacheLockSource);
    for (const DirectResolveTarget& target : targets) {
      Texture& texture = *target.texture;
@@ -130547,6 +131063,72 @@ index b06df31..2f2f118 100644
 +	0x0000029a,0x00000256,0x00050080,0x00000006,0x0000029b,0x0000029a,0x00000224,0x0003003e,
 +	0x00000256,0x0000029b,0x000200f9,0x00000257,0x000200f8,0x00000259,0x000100fd,0x00010038
  };
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index a690876..8bc0fb1 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -13,6 +13,8 @@
+ #include <cstring>
+ #include <utility>
+ 
++#include <xxhash.h>
++
+ #include <rex/assert.h>
+ #include <rex/bit.h>
+ #include <rex/cvar.h>
+@@ -346,22 +348,23 @@ void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last, bool inv
+   }
+ }
+ 
+-bool SharedMemory::CopyCpuRange(uint32_t start, std::span<uint8_t> destination) {
+-  if (start > kBufferSize || destination.size() > kBufferSize - start) {
++bool SharedMemory::ReadCpuRange(uint32_t start, size_t length,
++                                const std::function<void(const uint8_t*)>& reader) {
++  if (start > kBufferSize || length > kBufferSize - start) {
+     return false;
+   }
+-  if (destination.empty()) {
++  if (!length) {
+     return true;
+   }
+   if (!memory_invalidation_callback_handle_) return false;
+   // Protect before reading, outside the global lock (memory heaps have their own locks).
+   {
+     rex::thread::census::ProtectOwnerScope owner(rex::thread::census::ProtectOwner::kArmCopyCpu);
+-    memory().EnablePhysicalMemoryAccessCallbacks(start, uint32_t(destination.size()), true,
++    memory().EnablePhysicalMemoryAccessCallbacks(start, uint32_t(length), true,
+                                                  false);
+   }
+   const uint32_t first = start >> page_size_log2_;
+-  const uint32_t last = (start + uint32_t(destination.size()) - 1) >> page_size_log2_;
++  const uint32_t last = (start + uint32_t(length) - 1) >> page_size_log2_;
+   auto global_lock = global_critical_region_.Acquire(kSharedMemoryLockSource);
+   if ((last >> 6) >= system_page_flags_valid_and_gpu_written_.size()) {
+     return false;
+@@ -374,10 +377,22 @@ bool SharedMemory::CopyCpuRange(uint32_t start, std::span<uint8_t> destination)
+       return false;
+     }
+   }
+-  std::memcpy(destination.data(), memory().TranslatePhysical(start), destination.size());
++  reader(memory().TranslatePhysical(start));
+   return true;
+ }
+ 
++bool SharedMemory::CopyCpuRange(uint32_t start, std::span<uint8_t> destination) {
++  return ReadCpuRange(start, destination.size(), [&](const uint8_t* source) {
++    std::memcpy(destination.data(), source, destination.size());
++  });
++}
++
++bool SharedMemory::HashCpuRange(uint32_t start, size_t length, uint64_t seed, uint64_t& hash_out) {
++  return ReadCpuRange(start, length, [&](const uint8_t* source) {
++    hash_out = XXH3_64bits_withSeed(source, length, seed);
++  });
++}
++
+ bool SharedMemory::CopyCpuSnapshot(uint32_t start, std::span<uint8_t> destination) {
+   if (start > kBufferSize || destination.size() > kBufferSize - start) return false;
+   if (destination.empty()) return true;
 diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
 index b13ba72..498ec67 100644
 --- a/src/graphics/util/draw.cpp
@@ -130698,7 +131280,7 @@ index b13ba72..498ec67 100644
    // Offset relative to the beginning of the tile to put it in fewer bits.
    uint32_t sample_count_log2_x = uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index ce34d2a..f7e79fa 100644
+index ce34d2a..5d7ef7f 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -63,6 +63,19 @@
@@ -130796,7 +131378,17 @@ index ce34d2a..f7e79fa 100644
  
  namespace {
  
-@@ -3222,6 +3296,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+@@ -1241,6 +1315,9 @@ void VulkanCommandProcessor::LogMemoryBudget() {
+   REXGPU_INFO(
+       "Memory: {}; native surfaces {} ({} MB); textures {} MB; resident {} MB (peak {})", heaps,
+       surface_count, surfaces >> 20, textures >> 20, resident >> 20, memory_resident_peak_ >> 20);
++  if (texture_cache_) {
++    texture_cache_->LogContentStats();
++  }
+ }
+ 
+ void VulkanCommandProcessor::OnReduceMemory() {
+@@ -3222,6 +3299,7 @@ void VulkanCommandProcessor::ShutdownContext() {
      dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
    }
    command_buffers_writable_.clear();
@@ -130804,7 +131396,7 @@ index ce34d2a..f7e79fa 100644
  
    for (const auto& destroy_pair : destroy_framebuffers_) {
      dfn.vkDestroyFramebuffer(device, destroy_pair.second, nullptr);
-@@ -4044,6 +4119,9 @@ void VulkanCommandProcessor::ClearObjectSlotImage(VkPipelineStageFlags src_stage
+@@ -4044,6 +4122,9 @@ void VulkanCommandProcessor::ClearObjectSlotImage(VkPipelineStageFlags src_stage
  
  void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                         uint32_t frontbuffer_height) {
@@ -130814,7 +131406,7 @@ index ce34d2a..f7e79fa 100644
    DrawCostFrame();
    DrawProgramFrame();
    IssueSwapImpl(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-@@ -4121,6 +4199,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
+@@ -4121,6 +4202,7 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
      return;
    }
  
@@ -130822,7 +131414,7 @@ index ce34d2a..f7e79fa 100644
    // In case the swap command is the only one in the frame.
    if (!BeginSubmission(true)) {
      REXGPU_ERROR("XELOG_GPU PRESENT: BeginSubmission FAILED");
-@@ -4385,6 +4464,26 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
+@@ -4385,6 +4467,26 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
          bool use_pwl_gamma_ramp =
              frontbuffer_format == xenos::TextureFormat::k_2_10_10_10 ||
              frontbuffer_format == xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16;
@@ -130849,7 +131441,7 @@ index ce34d2a..f7e79fa 100644
          bool swap_source_requires_compute_rb_swap =
              !vulkan_device->properties().imageViewFormatSwizzle && swap_source_needs_rb_swap;
          auto select_swap_apply_gamma_compute_pipeline = [&](bool use_pwl,
-@@ -5234,6 +5333,9 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
+@@ -5234,6 +5336,9 @@ void VulkanCommandProcessor::IssueSwapImpl(uint32_t frontbuffer_ptr, uint32_t fr
                VK_PIPELINE_BIND_POINT_GRAPHICS, swap_apply_gamma_pipeline_layout_, 0,
                uint32_t(swap_descriptor_sets.size()), swap_descriptor_sets.data(), 0, nullptr);
  
@@ -130859,7 +131451,7 @@ index ce34d2a..f7e79fa 100644
            deferred_command_buffer_.CmdVkDraw(3, 1, 0, 0);
            deferred_command_buffer_.CmdVkEndRenderPass();
  
-@@ -7030,6 +7132,9 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
+@@ -7030,6 +7135,9 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
      uint64_t sampler_overflow_await_submission =
          texture_cache_->GetSubmissionToAwaitOnSamplerOverflow(samplers_overflowed_count);
      assert_true(sampler_overflow_await_submission <= GetCurrentSubmission());
@@ -130869,7 +131461,7 @@ index ce34d2a..f7e79fa 100644
      CheckSubmissionFenceAndDeviceLoss(sampler_overflow_await_submission);
    }
  
-@@ -7679,14 +7784,43 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
+@@ -7679,14 +7787,43 @@ bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint3
    uint64_t draw_gpu_timing = UINT64_MAX;
    if (fh1_native_executor_ && REXCVAR_GET(fh1_native_gpu_profile_draws)) {
      draw_gpu_timing = fh1_native_executor_->BeginLabelGpuTiming(
@@ -130914,7 +131506,7 @@ index ce34d2a..f7e79fa 100644
    if (primitive_processing_result.index_buffer_type ==
            PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
        shader_32bit_index_dma) {
-@@ -9032,7 +9166,17 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -9032,7 +9169,17 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
      if (command_buffer_pair.first > submission_completed_) {
        break;
      }
@@ -130933,7 +131525,7 @@ index ce34d2a..f7e79fa 100644
      command_buffers_submitted_.pop_front();
    }
  
-@@ -9113,6 +9257,13 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -9113,6 +9260,13 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
    // is still available, and whether the await was successful.
    uint64_t await_submission =
        is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
@@ -130947,7 +131539,7 @@ index ce34d2a..f7e79fa 100644
    CheckSubmissionFenceAndDeviceLoss(await_submission);
    if (device_lost_ || submission_completed_ < await_submission) {
      return false;
-@@ -9302,6 +9453,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -9302,6 +9456,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
          return false;
        }
        command_buffers_writable_.push_back(command_buffer);
@@ -130959,7 +131551,7 @@ index ce34d2a..f7e79fa 100644
      }
    }
  
-@@ -9441,6 +9597,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -9441,6 +9600,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
      }
      current_submission_wait_semaphores_.clear();
      command_buffers_submitted_.emplace_back(submission_current, command_buffer);
@@ -130969,7 +131561,7 @@ index ce34d2a..f7e79fa 100644
      command_buffers_writable_.pop_back();
      // Increments the current submission number, going to the next submission.
      submissions_in_flight_fences_.push_back(fence);
-@@ -9588,7 +9747,8 @@ bool VulkanCommandProcessor::ExecuteSubmission(
+@@ -9588,7 +9750,8 @@ bool VulkanCommandProcessor::ExecuteSubmission(
    {
      ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
          vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
@@ -130979,7 +131571,7 @@ index ce34d2a..f7e79fa 100644
    }
    if (submit_result != VK_SUCCESS) {
      REXGPU_ERROR("Failed to submit a Vulkan command buffer: {}", int32_t(submit_result));
-@@ -9874,7 +10034,13 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
+@@ -9874,7 +10037,13 @@ void VulkanCommandProcessor::SubmissionWorkerMain() {
                           .count());
      lock.lock();
      if (job.tape) {
@@ -131759,19 +132351,20 @@ index 2ed8b5a..91f89f1 100644
    // ordering barrier.
    Use(Usage::kTransferDestination,
 diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
-index c8d2897..87b91b1 100644
+index c8d2897..ed88618 100644
 --- a/src/graphics/vulkan/texture_cache.cpp
 +++ b/src/graphics/vulkan/texture_cache.cpp
-@@ -44,6 +44,8 @@
+@@ -44,6 +44,9 @@
  // into directly.
  REXCVAR_DECLARE(bool, fh1_texture_reload_probe);
  REXCVAR_DECLARE(bool, texture_gamma_host_srgb);
++REXCVAR_DECLARE(bool, texture_cache_content_reuse);
 +REXCVAR_DECLARE(bool, fh1_resolve_to_mips_cubes_16_16);
 +REXCVAR_DECLARE(bool, fh1_resolve_to_textures);
  REXCVAR_DEFINE_BOOL(vulkan_small_texture_copy_views, true, "GPU/Vulkan",
                      "Give textures of any size with 4-byte texels the raw-bits view resolves "
                      "write directly through, not only those of 256x256 texels or more")
-@@ -87,6 +89,17 @@ REXCVAR_DEFINE_INT32(vulkan_texture_memory_prealloc_mb, kTextureMemoryPreallocMB
+@@ -87,6 +90,17 @@ REXCVAR_DEFINE_INT32(vulkan_texture_memory_prealloc_mb, kTextureMemoryPreallocMB
      .range(0, 4096)
      .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
  
@@ -131789,7 +132382,7 @@ index c8d2897..87b91b1 100644
  namespace rex::graphics::vulkan {
  
  // Generated with `xb buildshaders`.
-@@ -1613,6 +1626,9 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
+@@ -1613,6 +1627,9 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
      sampler_used_first_ = &new_sampler;
    }
    sampler_used_last_ = &new_sampler;
@@ -131799,7 +132392,7 @@ index c8d2897..87b91b1 100644
    return vulkan_sampler;
  }
  
-@@ -1847,6 +1863,14 @@ uint32_t VulkanTextureCache::GetTextureLevelsToSkip(const TextureKey& key) {
+@@ -1847,6 +1864,14 @@ uint32_t VulkanTextureCache::GetTextureLevelsToSkip(const TextureKey& key) {
    while (skip < key.mip_max_level && (size >> skip) > max_size) {
      ++skip;
    }
@@ -131814,7 +132407,18 @@ index c8d2897..87b91b1 100644
    return skip;
  }
  
-@@ -1968,7 +1992,15 @@ VkResult VulkanTextureCache::CreateTextureImageForKey(TextureKey key, uint32_t s
+@@ -1922,6 +1947,10 @@ VkResult VulkanTextureCache::CreateTextureImageForKey(TextureKey key, uint32_t s
+   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
+   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+   image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  if (REXCVAR_GET(texture_cache_content_reuse)) {
++    // Textures with the same content are copied from one another.
++    image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  }
+   // Large single-level 2D textures in 4-, 8- or 16-byte uncompressed formats
+   // can be written by the buffer-to-image copy compute shader through a
+   // raw-bits view instead of vkCmdCopyBufferToImage (the copy engine).
+@@ -1968,7 +1997,15 @@ VkResult VulkanTextureCache::CreateTextureImageForKey(TextureKey key, uint32_t s
      image_create_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
      view_formats[view_format_count++] = GetSrgbHostFormat(formats[0]);
    }
@@ -131831,7 +132435,7 @@ index c8d2897..87b91b1 100644
      image_create_info.flags |=
          VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
      image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-@@ -2025,6 +2057,8 @@ void VulkanTextureCache::VulkanTexture::SwapImage(VkImage image, VmaAllocation a
+@@ -2025,6 +2062,8 @@ void VulkanTextureCache::VulkanTexture::SwapImage(VkImage image, VmaAllocation a
    if (copy_view_2d_ != VK_NULL_HANDLE) {
      retired.views.push_back(copy_view_2d_);
    }
@@ -131840,11 +132444,71 @@ index c8d2897..87b91b1 100644
    cache.retired_replacement_resources_.push_back(std::move(retired));
    image_ = image;
    allocation_ = allocation;
-@@ -2222,12 +2256,52 @@ bool VulkanTextureCache::TryLoadTextureReplacement(VulkanTexture& texture) {
+@@ -2222,12 +2261,112 @@ bool VulkanTextureCache::TryLoadTextureReplacement(VulkanTexture& texture) {
    return true;
  }
  
 -VkImageView VulkanTextureCache::PrepareDirectResolveWrite(Texture& texture) {
++bool VulkanTextureCache::TryCopyTextureFromDonor(Texture& destination_base, Texture& donor_base) {
++  VulkanTexture& destination = static_cast<VulkanTexture&>(destination_base);
++  VulkanTexture& donor = static_cast<VulkanTexture&>(donor_base);
++  const TextureKey key = destination.key();
++  // Same key, so the same host image, unless one was swapped for a replacement
++  // or limited in size.
++  if (destination.replacement_scale_log2() || donor.replacement_scale_log2() ||
++      destination.skipped_levels() != donor.skipped_levels()) {
++    return false;
++  }
++  const uint32_t skip_levels = destination.skipped_levels();
++  const uint32_t levels = key.mip_max_level + 1 - skip_levels;
++  const bool is_3d = key.dimension == xenos::DataDimension::k3D;
++  const uint32_t depth_or_array_size = key.GetDepthOrArraySize();
++
++  destination.MarkAsUsed();
++  donor.MarkAsUsed();
++  VkPipelineStageFlags src_stage_mask, dst_stage_mask;
++  VkAccessFlags src_access_mask, dst_access_mask;
++  VkImageLayout old_layout, new_layout;
++  const VulkanTexture::Usage donor_old_usage =
++      donor.SetUsage(VulkanTexture::Usage::kTransferSource);
++  if (donor_old_usage != VulkanTexture::Usage::kTransferSource) {
++    GetTextureUsageMasks(donor_old_usage, src_stage_mask, src_access_mask, old_layout);
++    GetTextureUsageMasks(VulkanTexture::Usage::kTransferSource, dst_stage_mask, dst_access_mask,
++                         new_layout);
++    command_processor_.PushImageMemoryBarrier(
++        donor.image(), ui::vulkan::util::InitializeSubresourceRange(),
++        src_stage_mask ? src_stage_mask : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage_mask,
++        src_access_mask, dst_access_mask, old_layout, new_layout);
++  }
++  const VulkanTexture::Usage destination_old_usage =
++      destination.SetUsage(VulkanTexture::Usage::kTransferDestination);
++  GetTextureUsageMasks(destination_old_usage, src_stage_mask, src_access_mask, old_layout);
++  GetTextureUsageMasks(VulkanTexture::Usage::kTransferDestination, dst_stage_mask,
++                       dst_access_mask, new_layout);
++  // Every level and layer is written, so the old contents need not stay.
++  command_processor_.PushImageMemoryBarrier(
++      destination.image(), ui::vulkan::util::InitializeSubresourceRange(),
++      src_stage_mask ? src_stage_mask : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage_mask,
++      src_access_mask, dst_access_mask, VK_IMAGE_LAYOUT_UNDEFINED, new_layout);
++  command_processor_.SubmitBarriers(true);
++
++  std::array<VkImageCopy, xenos::kTextureMaxMips> regions;
++  for (uint32_t level = 0; level < levels; ++level) {
++    VkImageCopy& region = regions[level];
++    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, is_3d ? 1 : depth_or_array_size};
++    region.srcOffset = {0, 0, 0};
++    region.dstSubresource = region.srcSubresource;
++    region.dstOffset = {0, 0, 0};
++    region.extent = {std::max((key.GetWidth() >> skip_levels) >> level, UINT32_C(1)),
++                     std::max((key.GetHeight() >> skip_levels) >> level, UINT32_C(1)),
++                     is_3d ? std::max(depth_or_array_size >> level, UINT32_C(1)) : 1};
++  }
++  command_processor_.deferred_command_buffer().CmdVkCopyImage(
++      donor.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.image(),
++      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions.data());
++  return true;
++}
++
 +bool VulkanTextureCache::IsDirectWriteImage(const TextureKey& key) const {
 +  if (!REXCVAR_GET(fh1_resolve_to_mips_cubes_16_16) || key.scaled_resolve || !key.tiled ||
 +      (key.dimension != xenos::DataDimension::kCube &&
@@ -131896,7 +132560,7 @@ index c8d2897..87b91b1 100644
    if (view == VK_NULL_HANDLE) {
      return VK_NULL_HANDLE;
    }
-@@ -2273,6 +2347,33 @@ VkImageView VulkanTextureCache::VulkanTexture::GetCopyView() {
+@@ -2273,6 +2412,33 @@ VkImageView VulkanTextureCache::VulkanTexture::GetCopyView() {
    return copy_view_;
  }
  
@@ -131930,7 +132594,7 @@ index c8d2897..87b91b1 100644
  VkImageView VulkanTextureCache::VulkanTexture::GetCopyView2D() {
    if (copy_view_2d_ != VK_NULL_HANDLE || !copy_words_) {
      return copy_view_2d_;
-@@ -2842,6 +2943,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryUntimed(Texture& textu
+@@ -2842,6 +3008,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryUntimed(Texture& textu
                                            &load_constants.host_offset);
        }
        command_processor_.SubmitBarriers(true);
@@ -131940,7 +132604,7 @@ index c8d2897..87b91b1 100644
        command_buffer.CmdVkDispatch(group_count_x, group_count_y, load_constants.size_blocks[2]);
        command_processor_.Checkpoint(VulkanCommandProcessor::CheckpointKind::kTextureLoadEnd,
                                      texture_key.base_page);
-@@ -3228,6 +3332,9 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
+@@ -3228,6 +3397,9 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
    if (copy_view_2d_ != VK_NULL_HANDLE) {
      dfn.vkDestroyImageView(device, copy_view_2d_, nullptr);
    }
@@ -131950,6 +132614,18 @@ index c8d2897..87b91b1 100644
    if (image_view_3d_as_2d_unsigned_ != VK_NULL_HANDLE) {
      mutable_cache.ReleaseBindlessView(image_view_3d_as_2d_unsigned_);
      dfn.vkDestroyImageView(device, image_view_3d_as_2d_unsigned_, nullptr);
+@@ -4825,6 +4997,11 @@ void VulkanTextureCache::GetTextureUsageMasks(VulkanTexture::Usage usage,
+       access_mask = VK_ACCESS_TRANSFER_WRITE_BIT;
+       layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+       break;
++    case VulkanTexture::Usage::kTransferSource:
++      stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
++      access_mask = VK_ACCESS_TRANSFER_READ_BIT;
++      layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++      break;
+     case VulkanTexture::Usage::kGuestShaderSampled:
+       stage_mask = guest_shader_pipeline_stages_;
+       access_mask = VK_ACCESS_SHADER_READ_BIT;
 diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
 index 9260d1e..56c53bd 100644
 --- a/src/input/CMakeLists.txt

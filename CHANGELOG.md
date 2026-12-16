@@ -13,9 +13,12 @@ pipeline descriptions only, no shader code.
   `audio/tracks` grow from 90.6 MB to 679.8 MB. On Linux, one race on Catalunya, the XMA Decoder thread fell from 3.7 %
   to 0.03 % of a core. On the console, two races with the PCM banks ran without sound problems or crashes. Compared
   with two earlier races on the XMA banks (same NRO, 960x540), CPU-bound slow frames fell from 26-27 to 14.5-15.8 per
-  minute. The later races had 11 AI cars instead of 7. Average fps stayed at about 29 (cap 30), and at least 740 MB of
-  GPU heap budget was left. The races differ, and thread CPU was not recorded, so this is an indication, not an exact
-  gain.
+  minute. The later races had 11 AI cars instead of 7. The XMA Decoder thread, measured as race medians, was at 0.0 %
+  of a core with the PCM banks. It was at 18.5-21.4 % with the original audio config, and at 11-12 % with the reduced
+  voice limits. The PCM races used the reduced limits, so the like-for-like saving is 11-12 % of a core. The GPU clock
+  was 614.4 MHz in the PCM races and 460.8 MHz in the older profiled races, so the fps numbers are not comparable.
+  At least 740 MB of GPU heap budget was left. The races differ, so the slow-frame numbers are an indication, not an
+  exact gain.
 - The NRO version string is 0.1.6. It said 0.1.0, so hbmenu and the home screen showed 0.1.0. Not yet tested on the
   console.
 - Patches regenerated: fm4-static-recomp `55378c4` (base `160ef51`).

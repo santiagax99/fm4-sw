@@ -2112,3 +2112,16 @@ New notes on this topic go at the end of this file.
   - Races are GPU bound now. In run 055, 336 of 418 slow frames waited for the GPU, so the mixer is
     not the limit.
   - The diagnostic counter is not in the repository.
+
+- **XMA sound banks converted to PCM** (`tools/fm4-audio-to-pcm.py`).
+  - 399 banks in `audio/cars`, `audio/Collisions` and `audio/tracks`: 90.6 MB became 679.8 MB.
+  - Sample counts, names, loop points and rates are kept. Banks that are PCM already are skipped.
+    The output of the final script is byte-identical to the banks that were raced.
+  - Linux reference build, one race each on one track (Catalunya, 12 cars, 90 s window): the XMA
+    Decoder thread fell from 3.7 % of a core to 0.03 %. The recorded race sound is the same within
+    1 dB in every frequency band. Process memory at the end was 43-61 MB higher.
+  - `heapSize` in `AudioEngineConfig.xml` needs no change. 30, 45, 60, 80 and 120 MB showed no difference.
+  - Total CPU is too noisy to claim a gain. Not yet tested on the console. No fps claim.
+  - Engine banks of the DLC packs are separate files and are not in the default paths.
+  - FSB4 values used by the script: bank flag 0x08 (big endian), sample mode 0x10 | 0x100 | 0x20 for
+    mono or 0x40 for stereo, 80 byte sample headers, 32 byte alignment.

@@ -3,6 +3,13 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
+## Unreleased
+
+- Audio: `tools/fm4-audio-to-pcm.py` converts the XMA sound banks (FMOD FSB4) of your own game copy to 16 bit big endian
+  PCM, so the game does not need the XMA decoder for them. The 399 banks in `audio/cars`, `audio/Collisions` and
+  `audio/tracks` grow from 90.6 MB to 679.8 MB. On Linux, one race on Catalunya, the XMA Decoder thread fell from 3.7 %
+  to 0.03 % of a core. Not yet tested on the console.
+
 ## 0.1.5 - 2026-12-15
 
 Sixth source-only release. It ships no binaries, no game data and no generated game code. The shader list holds

@@ -131,6 +131,9 @@ Both main patches apply with `git apply` on exactly those SDK and FM4 revisions.
    on an x86-64 host). `mesa-switch-build-opt2.patch` raises the optimization level to 2.
 3. Build the host code generator (`rexglue`) from the patched SDK.
 4. Extract your own Disc 1: `tools/prepare-game.sh <disc1.7z>`.
+   Optional: convert the XMA sound banks to PCM with
+   `tools/fm4-audio-to-pcm.py <Media dir> <new output dir>`. Copy the output over the Media folder on the SD card,
+   and keep the original banks in a separate copy.
 5. Generate code: run `rexglue codegen` on the FM4 project with
    `patches/fm4-rev1-main-xex.toml` as the analysis file (`tools/regen-build.sh` does codegen and
    the NRO builds in one go).

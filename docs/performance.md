@@ -706,6 +706,11 @@ New notes on this topic go at the end of this file.
   masseffect-nx measured -13 % instructions but only -3 % main thread time with them, so expect
   little. `REX_PLAIN_STACK` (non-volatile guest stack) broke the game on the reference (race
   reached, black output, a quarter of the draws): not usable as is.
+  - Replaced on 2026-12-16 by a shorter set (`patches/fm4-codegen-perf-overrides.toml`). `non_volatile_as_local` is out.
+    New are `interior_resume = false`, `direct_calls_bypass_thunk`, `fold_rodata_loads`, `host_local_register_saves` and
+    `host_local_lr`. The Linux executable shrank from 181 to 103 MB, and the NRO from 115.8 to 96.5 MB.
+  - Three races each on the Linux reference build: the render thread 823F6D60 fell from 19.9 to 17.1 % of a core. Total CPU fell from
+    178.3 to 174.7 %, which is close to the spread between races. The gain on the console is not measured separately.
 - Not done, needs the user's explicit yes (system configuration): the fourth CPU core (custom
   homebrew loader NPDM; masseffect-nx estimate 0 to +3 fps, stability risk).
 - The game has exactly 36 dynamic render controls (ids from the RTTI of the control classes.
@@ -2140,3 +2145,18 @@ New notes on this topic go at the end of this file.
   - Engine banks of the DLC packs are separate files and are not in the default paths.
   - FSB4 values used by the script: bank flag 0x08 (big endian), sample mode 0x10 | 0x100 | 0x20 for
     mono or 0x40 for stereo, 80 byte sample headers, 32 byte alignment.
+
+- **FMOD stereo mix** (`fm4_audio_stereo`, on by default on the Switch, off elsewhere).
+  - The game mixes 5.1. The option sets the FMOD speaker mode to stereo before `System::init`, so FMOD mixes two channels.
+  - Linux reference build, three races each on Catalunya with 12 cars: the mixer thread 82398F08 fell from 21.1 to 10.8 % of a core.
+    Total CPU fell from 192.3 to 178.3 %.
+  - The native voice mixer handles the two channel bus. A bit check over 2.5 million calls in a race found no difference
+    from the original code.
+  - No voice is lost. In 5.1, 19-45 % of the voice mixes go only to the centre or rear speakers. In stereo, FMOD folds
+    them into left and right. The share of voices with all gains at zero stays below 4 % in both modes.
+  - Console (GPU 460.8 MHz, 960x540, free play, 11 AI cars, PCM banks, original `AudioEngineConfig.xml`): one race of 116 s
+    averaged 28.3 fps (cap 30, windows 25.9-30.0). The mixer thread used 31.2 % of a core. Earlier runs in 5.1 used
+    56-59 % with the same voice limits. The NRO and the sound banks differ too, so this is not an exact gain.
+- **Launch from the home screen tile.** The same NRO ran at 20.8 fps when a homebrew menu started it (one race of 36 s), and
+  at 28.3 fps from the tile. CPU-bound slow frames were 98 against 6 per minute. The cause is not confirmed. A lower CPU
+  clock would fit, but the clocks of the slow run were not recorded.

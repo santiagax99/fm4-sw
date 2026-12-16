@@ -477,6 +477,13 @@ context = true
 registers = ["r3", "r4", "r5", "r6", "r7", "r8"]
 return_on_true = true
 
+# audio_native hooks (src/audio_native.cpp), Rev 1 only: FMOD's System::init, for the stereo mix.
+[[midasm_hook]]
+address = 0x82B3D860
+name = "Fm4AudioSystemInit"
+context = true
+registers = ["r3"]
+
 # audio_native hooks (src/audio_native.cpp), Rev 1 only: the audio mixer reverb block.
 [[midasm_hook]]
 address = 0x82B9F560

@@ -3,6 +3,16 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
+## Unreleased
+
+- Audio: FMOD mixes in stereo on the Switch (`fm4_audio_stereo`). On the Linux reference build this halves the mixer
+  thread, from 21.1 to 10.8 % of a core.
+- Codegen: a shorter set of options. The NRO shrinks from 115.8 to 96.5 MB.
+- One console race with both changes averaged 28.3 fps with 11 AI cars. Details are in
+  [docs/performance.md](docs/performance.md).
+- Patches regenerated: fm4-static-recomp `94d744e` (base `160ef51`). New hook entry `Fm4AudioSystemInit` in
+  `patches/fm4-rev1-main-xex.toml`, and the new option set `patches/fm4-codegen-perf-overrides.toml`.
+
 ## 0.1.6 - 2026-12-16
 
 Seventh source-only release. It ships no binaries, no game data and no generated game code. The shader list holds

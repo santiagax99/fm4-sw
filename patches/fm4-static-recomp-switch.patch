@@ -727,10 +727,10 @@ index 0000000..6d8ba9f
 +}
 diff --git a/src/audio_native.cpp b/src/audio_native.cpp
 new file mode 100644
-index 0000000..b6df70c
+index 0000000..1da46fa
 --- /dev/null
 +++ b/src/audio_native.cpp
-@@ -0,0 +1,2438 @@
+@@ -0,0 +1,2492 @@
 +// FM4 Switch port: native versions of the game's hottest audio mixer functions (Rev 1 guest
 +// addresses), to make its own mixing thread cheaper on the console (docs/PLAN.md section 7,
 +// "Native audio mixer").
@@ -783,6 +783,10 @@ index 0000000..b6df70c
 +                     "(82B60A20), 64 block filter (82AFE140, not checked yet); the others run the "
 +                     "recompiled code")
 +    .range(0, 127);
++
++REXCVAR_DEFINE_BOOL(fm4_audio_stereo, false, "Forza Motorsport 4",
++                    "Mix the game's sound in stereo instead of 5.1, for less audio CPU time: FMOD's "
++                    "effects then run on two channels instead of six. Read once, at the start");
 +
 +namespace {
 +
@@ -1528,6 +1532,8 @@ index 0000000..b6df70c
 +// picked by (bus, voice) channels. Native here: 6 x 1 and 6 x 2, the shapes the game mixes into
 +// its 5.1 bus; the helpers the original calls for the aligned part (0x82B96150, 0x82B96310) run
 +// as guest code with the same gain vectors on a guest stack frame laid out as the original's.
++// 2 x 1 and 2 x 2 (fm4_audio_stereo): the same with the helpers 0x82B95FA0 and 0x82B96078, which
++// take the two gains in f1 and f2; 2 x 2 with cross gains is one scalar loop in the original.
 +// 6 x 6: two guest tests pick a per-channel scale (diagonal or first column of the matrix, aligned
 +// part in helper 0x82B96518) or the full matrix, whose per-sample loop is native.
 +// ---------------------------------------------------------------------------------------------
@@ -1536,6 +1542,8 @@ index 0000000..b6df70c
 +constexpr uint32_t kMixMonoHelper = 0x82B96150;
 +constexpr uint32_t kMixStereoHelper = 0x82B96310;
 +constexpr uint32_t kMixScaleHelper = 0x82B96518;
++constexpr uint32_t kMixMonoToStereoHelper = 0x82B95FA0;
++constexpr uint32_t kMixStereoToStereoHelper = 0x82B96078;
 +constexpr uint32_t kMixMatrixTest = 0x82B49290;   // (object, 6, 6): 0 = use the diagonal
 +constexpr uint32_t kMixColumnTest = 0x82B49350;   // (object): 0 = use the first column
 +constexpr uint32_t kMixThreshold = 0x82000D0C;
@@ -1553,8 +1561,9 @@ index 0000000..b6df70c
 +  }
 +  const int32_t channels = int16_t(Load16(base, c.object + 36));
 +  const int32_t taps = int16_t(Load16(base, c.object + 38));
-+  if (c.bus_channels != 6 ||
-+      (c.voice_channels != 1 && c.voice_channels != 2 && c.voice_channels != 6) ||
++  if ((c.bus_channels != 6 && c.bus_channels != 2) ||
++      (c.voice_channels != 1 && c.voice_channels != 2 &&
++       (c.voice_channels != 6 || c.bus_channels != 6)) ||
 +      c.samples > 0x10000 || channels < 0 || channels > int32_t(kFilterMaxChannels) ||
 +      taps > int32_t(kFilterMaxTaps) || c.object >= kPhysicalWindow - 0x100) {
 +    g_why = "shape";
@@ -1643,6 +1652,34 @@ index 0000000..b6df70c
 +    }
 +  }
 +  auto SetStackF = [&](uint32_t off, float v) { StoreF(base, frame + off, v); };
++
++  if (bus_channels == 2) {
++    const bool mono = voice_channels == 1;
++    if (!mono && !(std::fabs(m[1]) < threshold && std::fabs(m[16]) < threshold)) {
++      for (uint32_t i = 0; i < samples; ++i, voice += 8, bus += 8) {
++        const float s0 = LoadF(base, voice);
++        const float s1 = LoadF(base, voice + 4);
++        StoreF(base, bus, Fma(s1, m[1], Mul(s0, m[0])) + LoadF(base, bus));
++        StoreF(base, bus + 4, Fma(s1, m[17], Mul(s0, m[16])) + LoadF(base, bus + 4));
++      }
++      return done();
++    }
++    const float left = m[0], right = mono ? m[16] : m[17];
++    // The mono loop runs until the voice is aligned too.
++    while (((bus & 15) != 0 || (mono && (voice & 15) != 0)) && samples != 0) {
++      StoreF(base, bus, Fma(LoadF(base, voice), left, LoadF(base, bus)));
++      StoreF(base, bus + 4,
++             Fma(LoadF(base, mono ? voice : voice + 4), right, LoadF(base, bus + 4)));
++      voice += 4 * voice_channels;
++      bus += 8;
++      --samples;
++    }
++    ctx.f1.f64 = left;
++    ctx.f2.f64 = right;
++    CallGuestAt(ctx, base, mono ? kMixMonoToStereoHelper : kMixStereoToStereoHelper, frame,
++                {voice, bus, samples});
++    return done();
++  }
 +
 +  if (voice_channels == 6) {
 +    CallGuestAt(ctx, base, kMixMatrixTest, frame, {c.object, 6, 6});
@@ -3169,6 +3206,23 @@ index 0000000..b6df70c
 +  }
 +  return done;
 +}
++
++// sub_82B3D860: FMOD's System::init, r3 = the system. The game never sets a speaker mode, so FMOD
++// mixes in its default, 5.1 (mode 5 at +22064, 6 channels at +1200). FMOD's own setter
++// sub_82B37A28(system, mode) only works before init; mode 2 is stereo.
++void Fm4AudioSystemInit(PPCContext& ctx, uint8_t* base, PPCRegister& r3) {
++  if (!REXCVAR_GET(fm4_audio_stereo)) return;
++  const uint32_t system = r3.u32;
++  const PPCContext saved = ctx;
++  static PPCFunc* const set_speaker_mode = rex::runtime::ResolveIndirectFunction(0x82B37A28);
++  ctx.r3.u64 = system;
++  ctx.r4.u64 = 2;
++  set_speaker_mode(ctx, base);
++  const uint32_t result = ctx.r3.u32;
++  ctx = saved;
++  REXLOG_INFO("Audio: FMOD stereo mix requested, result {}, speaker mode {}, {} channels", result,
++              Load32(base, system + 22064), Load32(base, system + 1200));
++}
 diff --git a/src/autopilot.cpp b/src/autopilot.cpp
 new file mode 100644
 index 0000000..dc32932
@@ -3506,7 +3560,7 @@ index 0000000..dc32932
 +              gap, ahead, fm4_static_recomp::RaceCameraName(base));
 +}
 diff --git a/src/built_in_defaults.cpp b/src/built_in_defaults.cpp
-index deabcfd..0e65ec6 100644
+index deabcfd..e923eb8 100644
 --- a/src/built_in_defaults.cpp
 +++ b/src/built_in_defaults.cpp
 @@ -17,6 +17,11 @@ REXCVAR_DEFINE_STRING(fm4_config_root, "", "Forza Motorsport 4",
@@ -3544,7 +3598,7 @@ index deabcfd..0e65ec6 100644
      Default{"texture_band_reloads", "false"},
      Default{"texture_layer_reloads", "false"},
      Default{"texture_selective_binding_reset", "false"},
-@@ -97,13 +111,38 @@ constexpr std::array kAfterGpuPlugin = {
+@@ -97,13 +111,41 @@ constexpr std::array kAfterGpuPlugin = {
      Default{"swap_post_effect_scene_only", "false"},
      Default{"execute_unclipped_draw_vs_on_cpu", "false"},
      Default{"force_convert_quad_lists_to_triangle_lists", "false"},
@@ -3557,6 +3611,9 @@ index deabcfd..0e65ec6 100644
 +    // spirv_fast_pixel_math off here: NAK maps the full Direct3D 9 multiply rule to the Maxwell's
 +    // own FMUL.FMZ, and the "fast" NaN check costs more (4648 instructions).
 +    Default{"spirv_specialize_texture_signs", "true"},
++    // The console plays two channels anyway. Reference race: FMOD's mixer thread 21.1 -> 10.8 % of
++    // a core, the whole game 192 -> 178 %.
++    Default{"fm4_audio_stereo", "true"},
 +    // EDRAM transfers whose destination the game overwrites before any read. A poison test
 +    // filled each destination instead of copying it, and no shot showed the poison: menus,
 +    // races in all five views, pause, photo mode, rewind, replay and results at 960x540, and

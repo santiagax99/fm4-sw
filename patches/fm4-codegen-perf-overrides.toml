@@ -1,7 +1,16 @@
-# Code generation options for speed, the safe subset of masseffect-nx app/perf_overrides.toml: guest
-# registers as C++ locals instead of PPCContext fields, so the compiler can keep them in host registers.
-# Root keys: they must stay outside any table.
+# Code generation options for speed. Root keys: they must stay outside any table.
+# Guest condition, count and XER registers are C++ locals instead of PPCContext fields.
 cr_as_local = true
-non_volatile_as_local = true
 xer_as_local = true
 ctr_as_local = true
+# No resume switch at each function entry: the title's fiber functions run on host fibers ([rexcrt]).
+interior_resume = false
+# Direct calls go to the function itself. A function that host code replaces with its own sub_ symbol
+# must then be listed in host_overridden_functions (none now).
+direct_calls_bypass_thunk = true
+# Loads of .rdata constants become literals. The runtime checks the hash of the ranges at start.
+fold_rodata_loads = true
+# The saved GPRs and the return address stay in C++ locals instead of the guest stack. These two do
+# nothing together with non_volatile_as_local, which made the code larger and was not faster.
+host_local_register_saves = true
+host_local_lr = true

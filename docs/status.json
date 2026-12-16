@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-14",
+  "updated": "2026-12-16",
   "project": "fm4-switch",
   "console_results": {
     "resolution": "960x540",
@@ -25,7 +25,7 @@
     "fm4-static-recomp": {
       "base": "160ef51",
       "patched_with": "patches/fm4-static-recomp-switch.patch",
-      "port_head": "3ab80c0"
+      "port_head": "55378c4"
     },
     "masseffect-nx": {
       "base": "650e14e"

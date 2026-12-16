@@ -3,15 +3,18 @@
 Releases come first. The daily log follows. Details and per-run numbers are in
 [docs/README.md](docs/README.md).
 
-## Unreleased
+## 0.1.6 - 2026-12-16
+
+Seventh source-only release. It ships no binaries, no game data and no generated game code. The shader list holds
+pipeline descriptions only, no shader code.
 
 - Audio: `tools/fm4-audio-to-pcm.py` converts the XMA sound banks (FMOD FSB4) of your own game copy to 16 bit big endian
   PCM, so the game does not need the XMA decoder for them. The 399 banks in `audio/cars`, `audio/Collisions` and
   `audio/tracks` grow from 90.6 MB to 679.8 MB. On Linux, one race on Catalunya, the XMA Decoder thread fell from 3.7 %
   to 0.03 % of a core. Not yet tested on the console.
-- The NRO version string is 0.1.5. It said 0.1.0, so hbmenu and the home screen showed 0.1.0. Not yet tested on the
+- The NRO version string is 0.1.6. It said 0.1.0, so hbmenu and the home screen showed 0.1.0. Not yet tested on the
   console.
-- Patches regenerated: fm4-static-recomp `3ab80c0` (base `160ef51`).
+- Patches regenerated: fm4-static-recomp `55378c4` (base `160ef51`).
 
 ## 0.1.5 - 2026-12-15
 

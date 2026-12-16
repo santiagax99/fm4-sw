@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 624b905..b0070b5 100644
+index 624b905..c0e2229 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -34,6 +34,8 @@ set(FM4_HOST_SOURCES
@@ -35,7 +35,7 @@ index 624b905..b0070b5 100644
 +    # code_image_check.cpp uses the SDK's SHA-256 (crypto/sha256.h).
 +    target_include_directories(fm4_static_recomp PRIVATE "${REXSDK_DIR}/thirdparty")
 +    rexglue_switch_add_nro(fm4_static_recomp NAME "Forza Motorsport 4" AUTHOR "fm4-switch"
-+        VERSION "0.1.5")
++        VERSION "0.1.6")
 +elseif(WIN32)
      add_executable(fm4_static_recomp WIN32
          ${FM4_HOST_SOURCES}

@@ -2122,15 +2122,21 @@ New notes on this topic go at the end of this file.
     1 dB in every frequency band. Process memory at the end was 43-61 MB higher.
   - `heapSize` in `AudioEngineConfig.xml` needs no change. 30, 45, 60, 80 and 120 MB showed no difference.
   - Total CPU is too noisy to claim a gain on Linux.
-  - Console, PCM banks: two races ran without sound problems or crashes. Compared with two earlier races on the XMA
-    banks (same NRO, 960x540), CPU-bound slow frames fell from 26-27 to 14.5-15.8 per minute. The later races had 11 AI
-    cars instead of 7. At least 740 MB of GPU heap budget was left.
-  - XMA Decoder thread, console race medians: 0.0 % of a core with the PCM banks. 18.5-21.4 % with the original audio
-    config. 11-12 % with the reduced voice limits (AudioEngineConfig cap 1). The PCM races used the reduced limits, so
-    the like-for-like saving is 11-12 % of a core.
-  - GPU clock: 614.4 MHz in the PCM races and 460.8 MHz in the older profiled races. The XMA result does not change,
-    but the fps numbers are not comparable, so none is claimed here.
-  - The races differ, so the slow-frame numbers are an indication, not an exact gain.
+  - Console, first PCM set (GPU 614.4 MHz, reduced voice limits): two races ran without sound problems or crashes.
+    Compared with two earlier races on the XMA banks (same NRO, 960x540), CPU-bound slow frames fell from 26-27 to
+    14.5-15.8 per minute. The later races had 11 AI cars instead of 7. At least 740 MB of GPU heap budget was left.
+  - XMA Decoder thread, console race medians of the first set: 0.0 % of a core with the PCM banks. 18.5-21.4 % with the
+    original audio config. 11-12 % with the reduced voice limits (AudioEngineConfig cap 1). The PCM races used the
+    reduced limits, so the like-for-like saving is 11-12 % of a core.
+  - Console, second PCM set (GPU 460.8 MHz, 960x540): two career races (180 s and 160 s in the log, 7 AI cars) ran
+    without a reported problem. Average 29.0 fps (cap 30). CPU-bound slow frames 4.5-5.0 per minute, GPU-bound 14-18 per
+    minute. XMA Decoder thread at 0.1 % of a core. CPU total 197 % of the 3 cores (300 %).
+  - Older races at the same clock (460.8 MHz) with the XMA banks and 11 AI cars: 27.3-28.3 fps, CPU-bound slow frames
+    11-28 per minute, GPU-bound 38-64 per minute, CPU total 263-296 % of 300 %.
+  - The GPU clock differed between the first set and the older profiled races, so fps numbers are not compared across
+    the two sets.
+  - The races differ in AI count, track and NRO. Treat the numbers as an indication, not an exact gain. Only the XMA
+    Decoder thread drop is a direct result of the PCM banks.
   - Engine banks of the DLC packs are separate files and are not in the default paths.
   - FSB4 values used by the script: bank flag 0x08 (big endian), sample mode 0x10 | 0x100 | 0x20 for
     mono or 0x40 for stereo, 80 byte sample headers, 32 byte alignment.

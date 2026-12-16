@@ -11,16 +11,13 @@ pipeline descriptions only, no shader code.
 - Audio: `tools/fm4-audio-to-pcm.py` converts the XMA sound banks (FMOD FSB4) of your own game copy to 16 bit big endian
   PCM, so the game does not need the XMA decoder for them. The 399 banks in `audio/cars`, `audio/Collisions` and
   `audio/tracks` grow from 90.6 MB to 679.8 MB. On Linux, one race on Catalunya, the XMA Decoder thread fell from 3.7 %
-  to 0.03 % of a core. On the console, two races with the PCM banks ran without sound problems or crashes. Compared
-  with two earlier races on the XMA banks (same NRO, 960x540), CPU-bound slow frames fell from 26-27 to 14.5-15.8 per
-  minute. The later races had 11 AI cars instead of 7. The XMA Decoder thread, measured as race medians, was at 0.0 %
-  of a core with the PCM banks. It was at 18.5-21.4 % with the original audio config, and at 11-12 % with the reduced
-  voice limits. The PCM races used the reduced limits, so the like-for-like saving is 11-12 % of a core. The GPU clock
-  was 614.4 MHz in the PCM races and 460.8 MHz in the older profiled races, so the fps numbers are not comparable.
-  At least 740 MB of GPU heap budget was left. The races differ, so the slow-frame numbers are an indication, not an
-  exact gain.
-- The NRO version string is 0.1.6. It said 0.1.0, so hbmenu and the home screen showed 0.1.0. Not yet tested on the
-  console.
+  to 0.03 % of a core. On the console, two career races with the PCM banks at GPU 460.8 MHz ran without sound problems
+  or crashes. They averaged 29.0 fps (cap 30) with 7 AI cars, and the XMA Decoder thread was at 0.1 % of a core. Three
+  older races with the XMA banks at the same clock, with 11 AI cars, averaged 27.3-28.3 fps. The races differ in AI
+  count, track and NRO, so this is not an exact gain. Only the XMA thread drop is a direct result of the PCM banks. The
+  console race medians are in [docs/performance.md](docs/performance.md).
+- The NRO version string is 0.1.6. It said 0.1.0, so hbmenu and the home screen showed 0.1.0. Two career races on the
+  console ran without a reported problem.
 - Patches regenerated: fm4-static-recomp `55378c4` (base `160ef51`).
 
 ## 0.1.5 - 2026-12-15
